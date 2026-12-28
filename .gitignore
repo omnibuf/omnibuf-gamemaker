@@ -1,0 +1,10 @@
+build/
+build-san/
+build-universal/
+dist/
+staged-native/
+*.yymps
+__pycache__/
+*.pyc
+.DS_Store
+compile_commands.json

@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Full CI & Conformance Gate
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Install conformance-runner
+        run: |
+          mise use -g go@1.27
+          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full CI suite
+        run: just ci
+
+  build-native:
+    name: Build Native Extension (${{ matrix.os_label }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os_label: linux-x86_64
+            lib_name: libomnibuf_gm.so
+            staged_name: libomnibuf_gm.so
+            ext: tar.gz
+            cmake_extra: ""
+          - runner: ubuntu-24.04-arm
+            os_label: linux-arm64
+            lib_name: libomnibuf_gm.so
+            staged_name: libomnibuf_gm_arm64.so
+            ext: tar.gz
+            cmake_extra: ""
+          - runner: macos-latest
+            os_label: macos-universal
+            lib_name: libomnibuf_gm.dylib
+            staged_name: libomnibuf_gm.dylib
+            ext: tar.gz
+            cmake_extra: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          - runner: windows-latest
+            os_label: windows-x86_64
+            lib_name: omnibuf_gm.dll
+            staged_name: omnibuf_gm.dll
+            ext: zip
+            cmake_extra: ""
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure and build libomnibuf_gm (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ -n "${{ matrix.cmake_extra }}" ]]; then
+            EXTRA_ARGS+=("${{ matrix.cmake_extra }}")
+          fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNIBUF_GM_BUILD_BENCH=OFF "${EXTRA_ARGS[@]}"
+          cmake --build build --config Release --target omnibuf_gm test_omnibuf_gm -j
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify macOS universal architectures
+        if: matrix.os_label == 'macos-universal'
+        shell: bash
+        run: |
+          lipo -info build/libomnibuf_gm.dylib
+          lipo build/libomnibuf_gm.dylib -verify_arch arm64 x86_64
+
+      - name: Stage native binary and platform archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          mkdir -p native-out dist-platform
+          LIB_PATH=$(find build -name "${{ matrix.lib_name }}" -type f | head -n 1)
+          if [[ -z "$LIB_PATH" ]]; then
+            echo "Built library ${{ matrix.lib_name }} not found under build/" >&2
+            exit 1
+          fi
+          cp "$LIB_PATH" "native-out/${{ matrix.staged_name }}"
+
+          STAGE="dist-platform/omnibuf-gamemaker-native-${VERSION}-${{ matrix.os_label }}"
+          mkdir -p "$STAGE"
+          cp "$LIB_PATH" "$STAGE/${{ matrix.staged_name }}"
+          cp native/include/omnibuf_gm.h LICENSE README.md "$STAGE/"
+          if [[ "${{ matrix.ext }}" == "zip" ]]; then
+            python3 -c '
+          import shutil
+          shutil.make_archive(
+              "dist-platform/omnibuf-gamemaker-native-${{ matrix.os_label }}",
+              "zip",
+              "dist-platform",
+              "'"$(basename "$STAGE")"'",
+          )
+          '
+          else
+            tar -C dist-platform -czf "dist-platform/omnibuf-gamemaker-native-${{ matrix.os_label }}.tar.gz" "$(basename "$STAGE")"
+          fi
+          rm -rf "$STAGE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-bin-${{ matrix.os_label }}
+          path: native-out/*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-dist-${{ matrix.os_label }}
+          path: dist-platform/*
+
+  release:
+    name: Bundle Self-Contained .yymps & Publish Release
+    needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-bin-*
+          path: staged-native
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build self-contained .yymps package
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ls -la staged-native
+          python3 scripts/pack_yymps.py \
+            --version "$TAG" \
+            --native-dir staged-native \
+            --output "dist/omnibuf-gamemaker-${TAG}.yymps" \
+            --verify
+
+      - name: Generate SHA-256 checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          (cd dist && sha256sum omnibuf-gamemaker-* > checksums.txt)
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes -R "${{ github.repository }}"
+          fi
+
+      - name: Publish .yymps to itch.io (optional)
+        if: env.BUTLER_API_KEY != ''
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          ITCH_TARGET: ${{ vars.ITCH_TARGET }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ITCH_TARGET:-}" ]]; then
+            echo "ITCH_TARGET repository variable not set; skipping butler push"
+            exit 0
+          fi
+          curl -fsSL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d butler-bin
+          chmod +x butler-bin/butler
+          TAG="${GITHUB_REF_NAME}"
+          ./butler-bin/butler push "dist/omnibuf-gamemaker-${TAG}.yymps" "${ITCH_TARGET}:gamemaker-yymps" --userversion "${TAG#v}"

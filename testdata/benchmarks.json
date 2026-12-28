@@ -1,0 +1,163 @@
+{
+  "language": "gamemaker",
+  "runtime": "Apple Clang 21.0.0 (C99 Native Extension)",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M1 Pro",
+  "workload": "PeerUpdate",
+  "categories": [
+    {
+      "id": "encode",
+      "title": "Full Message Encode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 144,
+          "opsPerSec": 6939180,
+          "wireBytes": 358,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 377,
+          "opsPerSec": 2654341,
+          "wireBytes": 341
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 2064,
+          "opsPerSec": 484545,
+          "wireBytes": 821
+        }
+      ]
+    },
+    {
+      "id": "decode",
+      "title": "Full Message Decode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 332,
+          "opsPerSec": 3011759,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 433,
+          "opsPerSec": 2309303
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 1070,
+          "opsPerSec": 934851
+        }
+      ]
+    },
+    {
+      "id": "lookup_city",
+      "title": "Read a Single Nested Field",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 51,
+          "opsPerSec": 19491317,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 433,
+          "opsPerSec": 2312037
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 1063,
+          "opsPerSec": 940574
+        }
+      ]
+    },
+    {
+      "id": "mutate_sequence",
+      "title": "Selective Single-Field Mutation",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 71,
+          "opsPerSec": 14017365,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 811,
+          "opsPerSec": 1233270
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 3152,
+          "opsPerSec": 317285
+        }
+      ]
+    },
+    {
+      "id": "encode_nested_shift",
+      "title": "Large Embedded Message Encode",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 717,
+          "opsPerSec": 1393964,
+          "wireBytes": 39250,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 890,
+          "opsPerSec": 1123776,
+          "wireBytes": 39227
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 83041,
+          "opsPerSec": 12042,
+          "wireBytes": 39699
+        }
+      ]
+    },
+    {
+      "id": "mutate_embedded_grow",
+      "title": "Embedded Message Growth",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (GameMaker C99)",
+          "nsPerOp": 348,
+          "opsPerSec": 2873315,
+          "wireBytes": 21893,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 4003,
+          "opsPerSec": 249811,
+          "wireBytes": 21923
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 55340,
+          "opsPerSec": 18070,
+          "wireBytes": 23932
+        }
+      ]
+    }
+  ]
+}

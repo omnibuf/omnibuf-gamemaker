@@ -1,0 +1,109 @@
+{
+  "$GMProject": "v1",
+  "%Name": "omnibuf_gamemaker",
+  "AudioGroups": [
+    {
+      "$GMAudioGroup": "",
+      "%Name": "audiogroup_default",
+      "name": "audiogroup_default",
+      "resourceType": "GMAudioGroup",
+      "resourceVersion": "2.0",
+      "targets": -1
+    }
+  ],
+  "configs": {
+    "children": [],
+    "name": "Default"
+  },
+  "defaultScriptType": 1,
+  "Folders": [
+    {
+      "$GMFolder": "",
+      "%Name": "OmniBuf",
+      "folderPath": "folders/OmniBuf.yy",
+      "name": "OmniBuf",
+      "resourceType": "GMFolder",
+      "resourceVersion": "2.0"
+    }
+  ],
+  "IncludedFiles": [],
+  "isEcma": false,
+  "LibraryEmitters": [],
+  "MetaData": {
+    "IDEVersion": "2024.11.0.179"
+  },
+  "name": "omnibuf_gamemaker",
+  "resources": [
+    {
+      "id": {
+        "name": "scr_omnibuf_wire",
+        "path": "scripts/scr_omnibuf_wire/scr_omnibuf_wire.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_encoder",
+        "path": "scripts/scr_omnibuf_encoder/scr_omnibuf_encoder.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_decoder",
+        "path": "scripts/scr_omnibuf_decoder/scr_omnibuf_decoder.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_blind",
+        "path": "scripts/scr_omnibuf_blind/scr_omnibuf_blind.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_opaque",
+        "path": "scripts/scr_omnibuf_opaque/scr_omnibuf_opaque.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_struct",
+        "path": "scripts/scr_omnibuf_struct/scr_omnibuf_struct.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "scr_omnibuf_bench",
+        "path": "scripts/scr_omnibuf_bench/scr_omnibuf_bench.yy"
+      }
+    },
+    {
+      "id": {
+        "name": "ext_omnibuf_native",
+        "path": "extensions/ext_omnibuf_native/ext_omnibuf_native.yy"
+      }
+    }
+  ],
+  "resourceType": "GMProject",
+  "resourceVersion": "2.0",
+  "RoomOrderNodes": [],
+  "templateType": "game",
+  "TextureGroups": [
+    {
+      "$GMTextureGroup": "",
+      "%Name": "Default",
+      "autocrop": true,
+      "border": 2,
+      "compressFormat": "bz2",
+      "customOptions": "",
+      "directory": "",
+      "groupParent": null,
+      "isScaled": true,
+      "loadType": "default",
+      "mipsToGenerate": 0,
+      "name": "Default",
+      "resourceType": "GMTextureGroup",
+      "resourceVersion": "2.0",
+      "targets": -1
+    }
+  ]
+}
