@@ -43,8 +43,10 @@ jobs:
   build-native:
     name: Build Native Extension (${{ matrix.os_label }})
     needs: verify
+    timeout-minutes: 25
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -59,12 +61,12 @@ jobs:
             staged_name: libomnibuf_gm_arm64.so
             ext: tar.gz
             cmake_extra: ""
-          - runner: macos-latest
+          - runner: ubuntu-24.04
             os_label: macos-universal
             lib_name: libomnibuf_gm.dylib
             staged_name: libomnibuf_gm.dylib
             ext: tar.gz
-            cmake_extra: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            cmake_extra: ""
           - runner: windows-latest
             os_label: windows-x86_64
             lib_name: omnibuf_gm.dll
@@ -74,7 +76,43 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Setup mise and llvm-lipo for macOS cross-compilation
+        if: matrix.os_label == 'macos-universal'
+        uses: jdx/mise-action@v5
+        with:
+          install: false
+          cache: false
+
+      - name: Cross-compile macOS universal libomnibuf_gm.dylib via Zig
+        if: matrix.os_label == 'macos-universal'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y llvm
+          mkdir -p build
+          SRCS=(
+            native/src/ob_wire.c
+            native/src/ob_blind.c
+            native/src/ob_opaque.c
+            native/src/ob_struct.c
+            native/src/ob_gm_ffi.c
+          )
+          CFLAGS=(
+            -std=c99 -O3 -DNDEBUG -shared -fvisibility=hidden
+            -Wall -Wextra -Wpedantic -Werror -Wshadow -Wundef -Wstrict-prototypes -Wmissing-prototypes
+            -DOMNIBUF_GM_BUILDING_DLL=1
+            -Inative/include -Inative/src
+            -Wl,-install_name,@loader_path/libomnibuf_gm.dylib
+          )
+          mise exec zig@0.17.1 -- zig cc -target aarch64-macos "${CFLAGS[@]}" "${SRCS[@]}" -o build/libomnibuf_gm.arm64.dylib
+          mise exec zig@0.17.1 -- zig cc -target x86_64-macos "${CFLAGS[@]}" "${SRCS[@]}" -o build/libomnibuf_gm.x86_64.dylib
+          llvm-lipo -create -output build/libomnibuf_gm.dylib build/libomnibuf_gm.arm64.dylib build/libomnibuf_gm.x86_64.dylib
+          rm -f build/libomnibuf_gm.arm64.dylib build/libomnibuf_gm.x86_64.dylib
+          llvm-lipo -info build/libomnibuf_gm.dylib
+          llvm-lipo build/libomnibuf_gm.dylib -verify_arch arm64 x86_64
+
       - name: Configure and build libomnibuf_gm (Release)
+        if: matrix.os_label != 'macos-universal'
         shell: bash
         run: |
           set -euo pipefail
@@ -85,13 +123,6 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMNIBUF_GM_BUILD_BENCH=OFF "${EXTRA_ARGS[@]}"
           cmake --build build --config Release --target omnibuf_gm test_omnibuf_gm -j
           ctest --test-dir build -C Release --output-on-failure
-
-      - name: Verify macOS universal architectures
-        if: matrix.os_label == 'macos-universal'
-        shell: bash
-        run: |
-          lipo -info build/libomnibuf_gm.dylib
-          lipo build/libomnibuf_gm.dylib -verify_arch arm64 x86_64
 
       - name: Stage native binary and platform archive
         shell: bash
