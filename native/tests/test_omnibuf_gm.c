@@ -414,6 +414,93 @@ static void test_simd_kernels(void) {
     free(big_dc);
 }
 
+static void test_zero_copy_view_and_arena(void) {
+    ob_peer_update_t p;
+    memset(&p, 0, sizeof(p));
+    p.asn = 64512u;
+    p.router_id.data = "edge-rtr-fra01.core.backbone.net";
+    p.router_id.len = 32u;
+    p.active = true;
+    p.uptime_sec = 1849203ULL;
+    p.rssi_dbm = -62;
+    p.cpu_load = 0.42875;
+
+    ob_str_t tags[4] = {{"tier1", 5u}, {"ebgp", 4u}, {"eu-central", 10u}, {"ixp-de-cix", 10u}};
+    p.tags = tags;
+    p.tags_len = 4u;
+
+    uint32_t prefixes[6] = {1u, 42u, 127u, 128u, 167772160u, 3232235520u};
+    p.prefixes = prefixes;
+    p.prefixes_len = 6u;
+
+    p.has_location = true;
+    p.location.region.data = "eu-central-1";
+    p.location.region.len = 12u;
+    p.location.datacenter.data = "FRA-Equinix-FR5";
+    p.location.datacenter.len = 15u;
+    p.location.city.data = "Frankfurt";
+    p.location.city.len = 9u;
+    p.location.rack = 42u;
+    p.location.latitude = 50.1109f;
+    p.location.longitude = 8.6821f;
+
+    ob_neighbor_t nbs[2] = {
+        {3356u, {"ae0.fra1.level3.net", 19u}, 850u, true},
+        {2914u, {"ae-12.r24.ntt.net", 17u}, 980u, false},
+    };
+    p.neighbors = nbs;
+    p.neighbors_len = 2u;
+    p.sequence = 9876543210ULL;
+
+    /* 1. Canonical fast path with stack-backed arena (zero heap allocations) */
+    ob_buf_t wire;
+    ob_buf_init(&wire);
+    CHECK(ob_peer_update_encode(&p, false, &wire) == OB_OK);
+
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t view;
+    CHECK(ob_peer_update_decode_view(wire.data, wire.len, &arena, &view) == OB_OK);
+    CHECK(arena.overflow_len == 0u);
+    CHECK(view.asn == 64512u);
+    CHECK(view.router_id.len == 32u &&
+          memcmp(view.router_id.data, "edge-rtr-fra01.core.backbone.net", 32u) == 0);
+    CHECK(view.active && view.uptime_sec == 1849203ULL && view.rssi_dbm == -62);
+    CHECK(ob_f64_to_bits(view.cpu_load) == ob_f64_to_bits(0.42875));
+    CHECK(view.tags_len == 4u && view.tags[2].len == 10u &&
+          memcmp(view.tags[2].data, "eu-central", 10u) == 0);
+    CHECK(view.prefixes_len == 6u && view.prefixes[0] == 1u && view.prefixes[5] == 3232235520u);
+    CHECK(view.has_location && view.location.city.len == 9u &&
+          memcmp(view.location.city.data, "Frankfurt", 9u) == 0);
+    CHECK(view.neighbors_len == 2u && view.neighbors[0].established &&
+          !view.neighbors[1].established);
+    CHECK(view.sequence == 9876543210ULL);
+    /* Verify zero-copy pointer borrows directly into wire.data */
+    CHECK((const uint8_t *)view.location.city.data >= wire.data &&
+          (const uint8_t *)view.location.city.data < wire.data + wire.len);
+
+    /* 2. Self-describing Field #0 triggers general fallback cleanly + tiny arena triggers overflow */
+    ob_buf_t wire_sd;
+    ob_buf_init(&wire_sd);
+    CHECK(ob_peer_update_encode(&p, true, &wire_sd) == OB_OK);
+
+    uint8_t tiny[32];
+    ob_arena_t small_arena;
+    ob_arena_init(&small_arena, tiny, sizeof(tiny));
+    ob_peer_update_view_t view_sd;
+    CHECK(ob_peer_update_decode_view(wire_sd.data, wire_sd.len, &small_arena, &view_sd) == OB_OK);
+    CHECK(small_arena.overflow_len > 0u);
+    CHECK(view_sd.asn == 64512u && view_sd.sequence == 9876543210ULL);
+    CHECK(view_sd.has_location && view_sd.location.city.len == 9u &&
+          memcmp(view_sd.location.city.data, "Frankfurt", 9u) == 0);
+
+    ob_arena_free(&small_arena);
+    ob_arena_free(&arena);
+    ob_buf_free(&wire_sd);
+    ob_buf_free(&wire);
+}
+
 int main(void) {
     test_varint_and_zigzag();
     test_utf8_validation();
@@ -423,6 +510,7 @@ int main(void) {
     test_opaque_lookup_and_splice();
     test_gamemaker_ffi_abi();
     test_simd_kernels();
+    test_zero_copy_view_and_arena();
 
     printf("test_omnibuf_gm: %d assertions passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

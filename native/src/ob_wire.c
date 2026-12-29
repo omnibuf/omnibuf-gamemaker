@@ -72,6 +72,63 @@ void ob_buf_reset(ob_buf_t *b) {
     b->oom = false;
 }
 
+/* =========================================================================
+ * Stack-Backed Bump Arena (zero-malloc hot path with heap overflow)
+ * ========================================================================= */
+
+void ob_arena_init(ob_arena_t *a, uint8_t *backing, size_t backing_cap) {
+    a->buf = backing;
+    a->pos = 0;
+    a->cap = backing_cap;
+    a->overflow = NULL;
+    a->overflow_len = 0;
+    a->overflow_cap = 0;
+}
+
+void ob_arena_reset(ob_arena_t *a) {
+    a->pos = 0;
+    for (size_t i = 0; i < a->overflow_len; i++) {
+        free(a->overflow[i]);
+    }
+    a->overflow_len = 0;
+}
+
+void ob_arena_free(ob_arena_t *a) {
+    ob_arena_reset(a);
+    free(a->overflow);
+    a->overflow = NULL;
+    a->overflow_cap = 0;
+}
+
+void *ob_arena_alloc(ob_arena_t *a, size_t size, size_t align) {
+    if (size == 0) {
+        return NULL;
+    }
+    size_t mask = (align > 1u) ? (align - 1u) : 0u;
+    size_t aligned = (a->pos + mask) & ~mask;
+    if (OB_LIKELY(aligned <= a->cap && size <= a->cap - aligned)) {
+        void *ptr = a->buf + aligned;
+        a->pos = aligned + size;
+        return ptr;
+    }
+    void *mem = malloc(size);
+    if (mem == NULL) {
+        return NULL;
+    }
+    if (a->overflow_len == a->overflow_cap) {
+        size_t ncap = a->overflow_cap == 0 ? 4u : a->overflow_cap * 2u;
+        void **next = (void **)realloc(a->overflow, ncap * sizeof(void *));
+        if (next == NULL) {
+            free(mem);
+            return NULL;
+        }
+        a->overflow = next;
+        a->overflow_cap = ncap;
+    }
+    a->overflow[a->overflow_len++] = mem;
+    return mem;
+}
+
 bool ob_buf_reserve(ob_buf_t *b, size_t additional) {
     if (b->oom) {
         return false;

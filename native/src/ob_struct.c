@@ -1370,10 +1370,15 @@ ob_status_t ob_peer_update_encode(const ob_peer_update_t *m, bool self_describin
         loc_body_len = location_wire_size(&m->location);
         total += 2u + ob_varint_size_inline(loc_body_len) + loc_body_len;
     }
+    size_t nb_sizes_stack[64];
+    size_t *nb_sizes = nb_sizes_stack;
     if (m->neighbors_len > 0) {
         nb_body_len = 1u + ob_varint_size_inline(m->neighbors_len);
         for (size_t i = 0; i < m->neighbors_len; i++) {
             size_t nsz = neighbor_wire_size(&m->neighbors[i]);
+            if (i < 64u) {
+                nb_sizes[i] = nsz;
+            }
             nb_body_len += ob_varint_size_inline(nsz) + nsz;
         }
         total += 2u + ob_varint_size_inline(nb_body_len) + nb_body_len;
@@ -1382,7 +1387,7 @@ ob_status_t ob_peer_update_encode(const ob_peer_update_t *m, bool self_describin
         total += 2u + ob_varint_size_inline(m->sequence);
     }
 
-    if (OB_UNLIKELY(!ob_buf_reserve(out, total))) {
+    if (OB_UNLIKELY(!ob_buf_ensure_fast(out, total))) {
         return OB_ERR_OUT_OF_MEMORY;
     }
 
@@ -1458,7 +1463,7 @@ ob_status_t ob_peer_update_encode(const ob_peer_update_t *m, bool self_describin
         *p++ = OB_WIRE_SUBMSG;
         p = ob_put_varint_fast(p, m->neighbors_len);
         for (size_t i = 0; i < m->neighbors_len; i++) {
-            size_t nsz = neighbor_wire_size(&m->neighbors[i]);
+            size_t nsz = (i < 64u) ? nb_sizes[i] : neighbor_wire_size(&m->neighbors[i]);
             p = ob_put_varint_fast(p, nsz);
             p = neighbor_write_fast(p, &m->neighbors[i]);
         }
@@ -1469,6 +1474,860 @@ ob_status_t ob_peer_update_encode(const ob_peer_update_t *m, bool self_describin
         p = ob_put_varint_fast(p, m->sequence);
     }
     out->len = (size_t)(p - out->data);
+    return OB_OK;
+}
+
+/* =========================================================================
+ * Zero-Copy Borrowed PeerUpdate View Decoder (Single-Pass Canonical + Arena)
+ * ========================================================================= */
+
+static inline bool location_decode_view_fast(const uint8_t *data, size_t len,
+                                             ob_location_view_t *out) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+
+    if (p < end && *p == 0x35u) {
+        p++;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        if (OB_UNLIKELY(!ob_is_ascii_simd(p, (size_t)slen))) {
+            return false;
+        }
+        out->region.data = (const char *)p;
+        out->region.len = (size_t)slen;
+        p += (size_t)slen;
+    } else {
+        out->region.data = NULL;
+        out->region.len = 0;
+    }
+    if (p < end && *p == 0x55u) {
+        p++;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        if (OB_UNLIKELY(!ob_is_ascii_simd(p, (size_t)slen))) {
+            return false;
+        }
+        out->datacenter.data = (const char *)p;
+        out->datacenter.len = (size_t)slen;
+        p += (size_t)slen;
+    } else {
+        out->datacenter.data = NULL;
+        out->datacenter.len = 0;
+    }
+    if (p < end && *p == 0x75u) {
+        p++;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        if (OB_UNLIKELY(!ob_is_ascii_simd(p, (size_t)slen))) {
+            return false;
+        }
+        out->city.data = (const char *)p;
+        out->city.len = (size_t)slen;
+        p += (size_t)slen;
+    } else {
+        out->city.data = NULL;
+        out->city.len = 0;
+    }
+    if (p < end && *p == 0x81u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->rack = (uint32_t)v;
+        p += vn;
+    } else {
+        out->rack = 0;
+    }
+    if (p < end && *p == 0xB1u) {
+        if (OB_UNLIKELY((size_t)(end - p) < 5u)) {
+            return false;
+        }
+        out->latitude = ob_bits_to_f32(ob_load_u32_unaligned(p + 1u));
+        p += 5u;
+    } else {
+        out->latitude = 0.0f;
+    }
+    if (p < end && *p == 0xD1u) {
+        if (OB_UNLIKELY((size_t)(end - p) < 5u)) {
+            return false;
+        }
+        out->longitude = ob_bits_to_f32(ob_load_u32_unaligned(p + 1u));
+        p += 5u;
+    } else {
+        out->longitude = 0.0f;
+    }
+    return p == end;
+}
+
+static inline bool neighbor_decode_view_fast(const uint8_t *data, size_t len,
+                                             ob_neighbor_view_t *out) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+
+    if (p < end && *p == 0x21u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->peer_asn = (uint32_t)v;
+        p += vn;
+    } else {
+        out->peer_asn = 0;
+    }
+    if (p < end && *p == 0x55u) {
+        p++;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        if (OB_UNLIKELY(!ob_is_ascii_simd(p, (size_t)slen))) {
+            return false;
+        }
+        out->router.data = (const char *)p;
+        out->router.len = (size_t)slen;
+        p += (size_t)slen;
+    } else {
+        out->router.data = NULL;
+        out->router.len = 0;
+    }
+    if (p < end && *p == 0x61u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->latency_us = (uint32_t)v;
+        p += vn;
+    } else {
+        out->latency_us = 0;
+    }
+    if (p < end && (*p & 0xFDu) == 0x85u) {
+        out->established = ((*p & 0x02u) != 0u);
+        p++;
+    } else {
+        out->established = false;
+    }
+    return p == end;
+}
+
+static bool peer_update_decode_view_canonical(const uint8_t *data, size_t len, ob_arena_t *arena,
+                                              ob_peer_update_view_t *out) {
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+
+    /* Field 1: asn (0x21) */
+    if (p < end && *p == 0x21u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->asn = (uint32_t)v;
+        p += vn;
+    } else {
+        out->asn = 0;
+    }
+    /* Field 2: router_id (0x55) */
+    if (p < end && *p == 0x55u) {
+        p++;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        if (OB_UNLIKELY(!ob_is_ascii_simd(p, (size_t)slen))) {
+            return false;
+        }
+        out->router_id.data = (const char *)p;
+        out->router_id.len = (size_t)slen;
+        p += (size_t)slen;
+    } else {
+        out->router_id.data = NULL;
+        out->router_id.len = 0;
+    }
+    /* Field 3: active (0x65 / 0x67) */
+    if (p < end && (*p & 0xFDu) == 0x65u) {
+        out->active = ((*p & 0x02u) != 0u);
+        p++;
+    } else {
+        out->active = false;
+    }
+    /* Field 4: uptime_sec (0x81) */
+    if (p < end && *p == 0x81u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->uptime_sec = v;
+        p += vn;
+    } else {
+        out->uptime_sec = 0;
+    }
+    /* Field 5: rssi_dbm (0xA3) */
+    if (p < end && *p == 0xA3u) {
+        p++;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->rssi_dbm = (int32_t)ob_zigzag_decode_inline(v);
+        p += vn;
+    } else {
+        out->rssi_dbm = 0;
+    }
+    /* Field 6: cpu_load (0xD3) */
+    if (p < end && *p == 0xD3u) {
+        if (OB_UNLIKELY((size_t)(end - p) < 9u)) {
+            return false;
+        }
+        out->cpu_load = ob_bits_to_f64(ob_load_u64_unaligned(p + 1u));
+        p += 9u;
+    } else {
+        out->cpu_load = 0.0;
+    }
+    /* Field 7: tags (0xFB = WireArray(WireString)) */
+    if (p < end && *p == 0xFBu) {
+        p++;
+        uint64_t alen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &alen);
+        if (OB_UNLIKELY(vn == 0 || alen < 2u || alen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        const uint8_t *abody = p;
+        const uint8_t *aend = p + (size_t)alen;
+        if (OB_UNLIKELY(abody[0] != OB_WIRE_STRING)) {
+            return false;
+        }
+        uint64_t cnt = 0;
+        size_t cn = ob_varint_decode_fast(abody + 1u, (size_t)(aend - abody - 1u), &cnt);
+        const uint8_t *tp = abody + 1u + cn;
+        if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - tp) || (cnt == 0 && tp != aend))) {
+            return false;
+        }
+        if (cnt > 0) {
+            if (OB_UNLIKELY(!ob_is_ascii_simd(tp, (size_t)(aend - tp)))) {
+                return false;
+            }
+            ob_str_view_t *arr = (ob_str_view_t *)ob_arena_alloc_fast(
+                arena, (size_t)cnt * sizeof(ob_str_view_t), 8u);
+            if (OB_UNLIKELY(arr == NULL)) {
+                return false;
+            }
+            for (size_t i = 0; i < (size_t)cnt; i++) {
+                uint64_t slen = 0;
+                size_t sn = ob_varint_decode_fast(tp, (size_t)(aend - tp), &slen);
+                if (OB_UNLIKELY(sn == 0 || slen > (uint64_t)(aend - tp - sn))) {
+                    return false;
+                }
+                tp += sn;
+                arr[i].data = (const char *)tp;
+                arr[i].len = (size_t)slen;
+                tp += (size_t)slen;
+            }
+            if (OB_UNLIKELY(tp != aend)) {
+                return false;
+            }
+            out->tags = arr;
+            out->tags_len = (size_t)cnt;
+        } else {
+            out->tags = NULL;
+            out->tags_len = 0;
+        }
+        p = aend;
+    } else {
+        out->tags = NULL;
+        out->tags_len = 0;
+    }
+    /* Field 8: prefixes ({0x36, 0x02} = WireArray(WireUint)) */
+    if ((size_t)(end - p) >= 2u && p[0] == 0x36u && p[1] == 0x02u) {
+        p += 2u;
+        uint64_t alen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &alen);
+        if (OB_UNLIKELY(vn == 0 || alen < 2u || alen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        const uint8_t *abody = p;
+        const uint8_t *aend = p + (size_t)alen;
+        if (OB_UNLIKELY(abody[0] != OB_WIRE_UINT)) {
+            return false;
+        }
+        uint64_t cnt = 0;
+        size_t cn = ob_varint_decode_fast(abody + 1u, (size_t)(aend - abody - 1u), &cnt);
+        const uint8_t *pp = abody + 1u + cn;
+        if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - pp) || (cnt == 0 && pp != aend))) {
+            return false;
+        }
+        if (cnt > 0) {
+            uint32_t *arr =
+                (uint32_t *)ob_arena_alloc_fast(arena, (size_t)cnt * sizeof(uint32_t), 4u);
+            if (OB_UNLIKELY(arr == NULL)) {
+                return false;
+            }
+            size_t i = 0;
+            if ((size_t)cnt >= 4u && (*pp & 1u) != 0u) {
+                size_t lim = (size_t)cnt < (size_t)(aend - pp) ? (size_t)cnt : (size_t)(aend - pp);
+                size_t k = ob_decode_1b_varints_u32_simd(pp, arr, lim);
+                pp += k;
+                i = k;
+            }
+            while (i < (size_t)cnt) {
+                uint64_t v = 0;
+                size_t sn = ob_varint_decode_fast(pp, (size_t)(aend - pp), &v);
+                if (OB_UNLIKELY(sn == 0)) {
+                    return false;
+                }
+                pp += sn;
+                arr[i++] = (uint32_t)v;
+            }
+            if (OB_UNLIKELY(pp != aend)) {
+                return false;
+            }
+            out->prefixes = arr;
+            out->prefixes_len = (size_t)cnt;
+        } else {
+            out->prefixes = NULL;
+            out->prefixes_len = 0;
+        }
+        p = aend;
+    } else {
+        out->prefixes = NULL;
+        out->prefixes_len = 0;
+    }
+    /* Field 9: location ({0x72, 0x02} = WireSubMsg) */
+    if ((size_t)(end - p) >= 2u && p[0] == 0x72u && p[1] == 0x02u) {
+        p += 2u;
+        uint64_t slen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &slen);
+        if (OB_UNLIKELY(vn == 0 || slen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        out->has_location = true;
+        if (OB_UNLIKELY(!location_decode_view_fast(p, (size_t)slen, &out->location))) {
+            return false;
+        }
+        p += (size_t)slen;
+    } else {
+        out->has_location = false;
+        memset(&out->location, 0, sizeof(out->location));
+    }
+    /* Field 10: neighbors ({0xB6, 0x02} = WireArray(WireSubMsg)) */
+    if ((size_t)(end - p) >= 2u && p[0] == 0xB6u && p[1] == 0x02u) {
+        p += 2u;
+        uint64_t alen = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &alen);
+        if (OB_UNLIKELY(vn == 0 || alen < 2u || alen > (uint64_t)(end - p - vn))) {
+            return false;
+        }
+        p += vn;
+        const uint8_t *abody = p;
+        const uint8_t *aend = p + (size_t)alen;
+        if (OB_UNLIKELY(abody[0] != OB_WIRE_SUBMSG)) {
+            return false;
+        }
+        uint64_t cnt = 0;
+        size_t cn = ob_varint_decode_fast(abody + 1u, (size_t)(aend - abody - 1u), &cnt);
+        const uint8_t *np = abody + 1u + cn;
+        if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - np) || (cnt == 0 && np != aend))) {
+            return false;
+        }
+        if (cnt > 0) {
+            ob_neighbor_view_t *arr = (ob_neighbor_view_t *)ob_arena_alloc_fast(
+                arena, (size_t)cnt * sizeof(ob_neighbor_view_t), 8u);
+            if (OB_UNLIKELY(arr == NULL)) {
+                return false;
+            }
+            for (size_t i = 0; i < (size_t)cnt; i++) {
+                uint64_t slen = 0;
+                size_t sn = ob_varint_decode_fast(np, (size_t)(aend - np), &slen);
+                if (OB_UNLIKELY(sn == 0 || slen > (uint64_t)(aend - np - sn))) {
+                    return false;
+                }
+                np += sn;
+                if (OB_UNLIKELY(!neighbor_decode_view_fast(np, (size_t)slen, &arr[i]))) {
+                    return false;
+                }
+                np += (size_t)slen;
+            }
+            if (OB_UNLIKELY(np != aend)) {
+                return false;
+            }
+            out->neighbors = arr;
+            out->neighbors_len = (size_t)cnt;
+        } else {
+            out->neighbors = NULL;
+            out->neighbors_len = 0;
+        }
+        p = aend;
+    } else {
+        out->neighbors = NULL;
+        out->neighbors_len = 0;
+    }
+    /* Field 11: sequence ({0xC2, 0x02} = WireUint) */
+    if ((size_t)(end - p) >= 2u && p[0] == 0xC2u && p[1] == 0x02u) {
+        p += 2u;
+        uint64_t v = 0;
+        size_t vn = ob_varint_decode_fast(p, (size_t)(end - p), &v);
+        if (OB_UNLIKELY(vn == 0)) {
+            return false;
+        }
+        out->sequence = v;
+        p += vn;
+    } else {
+        out->sequence = 0;
+    }
+    return p == end;
+}
+
+static ob_status_t location_decode_view_general(const uint8_t *data, size_t len, uint32_t depth,
+                                                ob_decode_state_t *st, ob_location_view_t *out) {
+    if (depth > st->max_depth) {
+        return OB_ERR_DEPTH_EXCEEDED;
+    }
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        ob_status_t err = OB_OK;
+        size_t tn = ob_varint_decode(data + pos, len - pos, &tag, &err);
+        if (tn == 0) {
+            return err;
+        }
+        if ((tag >> 4) > OB_MAX_FIELD_NUM) {
+            return OB_ERR_INVALID_TAG;
+        }
+        pos += tn;
+        uint32_t fnum = (uint32_t)(tag >> 4);
+        uint8_t wt = (uint8_t)(tag & 0x0Fu);
+        if (fnum == 0) {
+            err = ob_validate_field0(data, len, pos, wt, depth, st, &pos);
+            if (err != OB_OK) {
+                return err;
+            }
+            continue;
+        }
+        switch (fnum) {
+        case 1u:
+        case 2u:
+        case 3u:
+            if (wt != OB_WIRE_STRING) {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            } else {
+                const uint8_t *sp = NULL;
+                size_t slen = 0;
+                err = ob_read_str_slice(data, len, pos, &sp, &slen, &pos);
+                if (err == OB_OK) {
+                    ob_str_view_t *dst = (fnum == 1u)   ? &out->region
+                                         : (fnum == 2u) ? &out->datacenter
+                                                        : &out->city;
+                    dst->data = (const char *)sp;
+                    dst->len = slen;
+                }
+            }
+            break;
+        case 4u:
+            if (wt != OB_WIRE_UINT) {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            } else {
+                uint64_t v = 0;
+                size_t vn = ob_varint_decode(data + pos, len - pos, &v, &err);
+                if (vn == 0) {
+                    return err;
+                }
+                pos += vn;
+                out->rack = (uint32_t)v;
+            }
+            break;
+        case 5u:
+        case 6u:
+            if (wt != OB_WIRE_FLOAT32) {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            } else if (len - pos < 4u) {
+                return OB_ERR_TRUNCATED;
+            } else {
+                float f = ob_bits_to_f32(ob_read_u32_le(data + pos));
+                pos += 4u;
+                if (fnum == 5u) {
+                    out->latitude = f;
+                } else {
+                    out->longitude = f;
+                }
+            }
+            break;
+        default:
+            err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            break;
+        }
+        if (err != OB_OK) {
+            return err;
+        }
+    }
+    return OB_OK;
+}
+
+static ob_status_t neighbor_decode_view_general(const uint8_t *data, size_t len, uint32_t depth,
+                                                ob_decode_state_t *st, ob_neighbor_view_t *out) {
+    if (depth > st->max_depth) {
+        return OB_ERR_DEPTH_EXCEEDED;
+    }
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        ob_status_t err = OB_OK;
+        size_t tn = ob_varint_decode(data + pos, len - pos, &tag, &err);
+        if (tn == 0) {
+            return err;
+        }
+        if ((tag >> 4) > OB_MAX_FIELD_NUM) {
+            return OB_ERR_INVALID_TAG;
+        }
+        pos += tn;
+        uint32_t fnum = (uint32_t)(tag >> 4);
+        uint8_t wt = (uint8_t)(tag & 0x0Fu);
+        if (fnum == 0) {
+            err = ob_validate_field0(data, len, pos, wt, depth, st, &pos);
+            if (err != OB_OK) {
+                return err;
+            }
+            continue;
+        }
+        switch (fnum) {
+        case 1u:
+        case 3u:
+            if (wt != OB_WIRE_UINT) {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            } else {
+                uint64_t v = 0;
+                size_t vn = ob_varint_decode(data + pos, len - pos, &v, &err);
+                if (vn == 0) {
+                    return err;
+                }
+                pos += vn;
+                if (fnum == 1u) {
+                    out->peer_asn = (uint32_t)v;
+                } else {
+                    out->latency_us = (uint32_t)v;
+                }
+            }
+            break;
+        case 2u:
+            if (wt != OB_WIRE_STRING) {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            } else {
+                const uint8_t *sp = NULL;
+                size_t slen = 0;
+                err = ob_read_str_slice(data, len, pos, &sp, &slen, &pos);
+                if (err == OB_OK) {
+                    out->router.data = (const char *)sp;
+                    out->router.len = slen;
+                }
+            }
+            break;
+        case 4u:
+            if (wt == OB_WIRE_BOOL_TRUE || wt == OB_WIRE_BOOL_FALSE) {
+                out->established = (wt == OB_WIRE_BOOL_TRUE);
+            } else {
+                err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            }
+            break;
+        default:
+            err = ob_validate_value(data, len, pos, wt, depth, st, &pos);
+            break;
+        }
+        if (err != OB_OK) {
+            return err;
+        }
+    }
+    return OB_OK;
+}
+
+ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena_t *arena,
+                                       ob_peer_update_view_t *out) {
+    if (OB_UNLIKELY(arena == NULL || out == NULL || (data == NULL && len > 0))) {
+        return OB_ERR_INVALID_ARG;
+    }
+    size_t saved_pos = arena->pos;
+    if (OB_LIKELY(len <= OB_MAX_MESSAGE_BYTES &&
+                  peer_update_decode_view_canonical(data, len, arena, out))) {
+        return OB_OK;
+    }
+
+    /* Fallback to general tag-switch view decoder (handles out-of-order, Field #0, non-ASCII). */
+    arena->pos = saved_pos;
+    memset(out, 0, sizeof(*out));
+    ob_decode_state_t st;
+    ob_decode_state_init(&st);
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        ob_status_t err = OB_OK;
+        size_t tn = ob_varint_decode(data + pos, len - pos, &tag, &err);
+        if (tn == 0) {
+            return err;
+        }
+        if ((tag >> 4) > OB_MAX_FIELD_NUM) {
+            return OB_ERR_INVALID_TAG;
+        }
+        pos += tn;
+        uint32_t fnum = (uint32_t)(tag >> 4);
+        uint8_t wt = (uint8_t)(tag & 0x0Fu);
+        if (fnum == 0) {
+            err = ob_validate_field0(data, len, pos, wt, 0, &st, &pos);
+            if (err != OB_OK) {
+                return err;
+            }
+            continue;
+        }
+        switch (fnum) {
+        case 1u:
+            if (wt != OB_WIRE_UINT) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                uint64_t v = 0;
+                size_t vn = ob_varint_decode(data + pos, len - pos, &v, &err);
+                if (vn == 0) {
+                    return err;
+                }
+                pos += vn;
+                out->asn = (uint32_t)v;
+            }
+            break;
+        case 2u:
+            if (wt != OB_WIRE_STRING) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                const uint8_t *sp = NULL;
+                size_t slen = 0;
+                err = ob_read_str_slice(data, len, pos, &sp, &slen, &pos);
+                if (err == OB_OK) {
+                    out->router_id.data = (const char *)sp;
+                    out->router_id.len = slen;
+                }
+            }
+            break;
+        case 3u:
+            if (wt == OB_WIRE_BOOL_TRUE || wt == OB_WIRE_BOOL_FALSE) {
+                out->active = (wt == OB_WIRE_BOOL_TRUE);
+            } else {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            }
+            break;
+        case 4u:
+        case 11u:
+            if (wt != OB_WIRE_UINT) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                uint64_t v = 0;
+                size_t vn = ob_varint_decode(data + pos, len - pos, &v, &err);
+                if (vn == 0) {
+                    return err;
+                }
+                pos += vn;
+                if (fnum == 4u) {
+                    out->uptime_sec = v;
+                } else {
+                    out->sequence = v;
+                }
+            }
+            break;
+        case 5u:
+            if (wt != OB_WIRE_SINT) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                uint64_t v = 0;
+                size_t vn = ob_varint_decode(data + pos, len - pos, &v, &err);
+                if (vn == 0) {
+                    return err;
+                }
+                pos += vn;
+                out->rssi_dbm = (int32_t)ob_zigzag_decode(v);
+            }
+            break;
+        case 6u:
+            if (wt != OB_WIRE_FLOAT64) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else if (len - pos < 8u) {
+                err = OB_ERR_TRUNCATED;
+            } else {
+                out->cpu_load = ob_bits_to_f64(ob_read_u64_le(data + pos));
+                pos += 8u;
+            }
+            break;
+        case 7u:
+            if (wt != OB_WIRE_ARRAY) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                const uint8_t *body = NULL;
+                size_t blen = 0;
+                err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
+                if (err == OB_OK) {
+                    ob_array_hdr_t ah;
+                    if (!ob_parse_array_header(body, blen, &ah) || ah.elem_wt != OB_WIRE_STRING) {
+                        err = OB_ERR_INVALID_CONTAINER;
+                    } else if (!ob_charge_elements(&st, ah.count)) {
+                        err = OB_ERR_LIMIT_EXCEEDED;
+                    } else if (ah.count > 0) {
+                        ob_str_view_t *next = (ob_str_view_t *)ob_arena_alloc(
+                            arena, (out->tags_len + ah.count) * sizeof(ob_str_view_t), 8u);
+                        if (next == NULL) {
+                            return OB_ERR_OUT_OF_MEMORY;
+                        }
+                        if (out->tags_len > 0) {
+                            memcpy(next, out->tags, out->tags_len * sizeof(ob_str_view_t));
+                        }
+                        out->tags = next;
+                        size_t p = ah.body_pos;
+                        for (size_t i = 0; i < ah.count; i++) {
+                            const uint8_t *sp = NULL;
+                            size_t slen = 0;
+                            err = ob_read_str_slice(body, blen, p, &sp, &slen, &p);
+                            if (err != OB_OK) {
+                                break;
+                            }
+                            out->tags[out->tags_len].data = (const char *)sp;
+                            out->tags[out->tags_len].len = slen;
+                            out->tags_len++;
+                        }
+                        if (err == OB_OK && p != blen) {
+                            err = OB_ERR_TRAILING_BYTES;
+                        }
+                    }
+                }
+            }
+            break;
+        case 8u:
+            if (wt != OB_WIRE_ARRAY) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                const uint8_t *body = NULL;
+                size_t blen = 0;
+                err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
+                if (err == OB_OK) {
+                    ob_array_hdr_t ah;
+                    if (!ob_parse_array_header(body, blen, &ah) || ah.elem_wt != OB_WIRE_UINT) {
+                        err = OB_ERR_INVALID_CONTAINER;
+                    } else if (!ob_charge_elements(&st, ah.count)) {
+                        err = OB_ERR_LIMIT_EXCEEDED;
+                    } else if (ah.count > 0) {
+                        uint32_t *next = (uint32_t *)ob_arena_alloc(
+                            arena, (out->prefixes_len + ah.count) * sizeof(uint32_t), 4u);
+                        if (next == NULL) {
+                            return OB_ERR_OUT_OF_MEMORY;
+                        }
+                        if (out->prefixes_len > 0) {
+                            memcpy(next, out->prefixes, out->prefixes_len * sizeof(uint32_t));
+                        }
+                        out->prefixes = next;
+                        size_t p = ah.body_pos;
+                        for (size_t i = 0; i < ah.count; i++) {
+                            uint64_t v = 0;
+                            size_t vn = ob_varint_decode(body + p, blen - p, &v, &err);
+                            if (vn == 0) {
+                                break;
+                            }
+                            p += vn;
+                            out->prefixes[out->prefixes_len++] = (uint32_t)v;
+                        }
+                        if (err == OB_OK && p != blen) {
+                            err = OB_ERR_TRAILING_BYTES;
+                        }
+                    }
+                }
+            }
+            break;
+        case 9u:
+            if (wt != OB_WIRE_SUBMSG) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                const uint8_t *sub = NULL;
+                size_t slen = 0;
+                err = ob_read_len_slice(data, len, pos, 0, &sub, &slen, &pos);
+                if (err == OB_OK) {
+                    out->has_location = true;
+                    err = location_decode_view_general(sub, slen, 1u, &st, &out->location);
+                }
+            }
+            break;
+        case 10u:
+            if (wt != OB_WIRE_ARRAY) {
+                err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            } else {
+                const uint8_t *body = NULL;
+                size_t blen = 0;
+                err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
+                if (err == OB_OK) {
+                    ob_array_hdr_t ah;
+                    if (!ob_parse_array_header(body, blen, &ah) || ah.elem_wt != OB_WIRE_SUBMSG) {
+                        err = OB_ERR_INVALID_CONTAINER;
+                    } else if (!ob_charge_elements(&st, ah.count)) {
+                        err = OB_ERR_LIMIT_EXCEEDED;
+                    } else if (ah.count > 0) {
+                        ob_neighbor_view_t *next = (ob_neighbor_view_t *)ob_arena_alloc(
+                            arena, (out->neighbors_len + ah.count) * sizeof(ob_neighbor_view_t),
+                            8u);
+                        if (next == NULL) {
+                            return OB_ERR_OUT_OF_MEMORY;
+                        }
+                        if (out->neighbors_len > 0) {
+                            memcpy(next, out->neighbors,
+                                   out->neighbors_len * sizeof(ob_neighbor_view_t));
+                        }
+                        out->neighbors = next;
+                        size_t p = ah.body_pos;
+                        for (size_t i = 0; i < ah.count; i++) {
+                            const uint8_t *sub = NULL;
+                            size_t slen = 0;
+                            err = ob_read_len_slice(body, blen, p, 0, &sub, &slen, &p);
+                            if (err != OB_OK) {
+                                break;
+                            }
+                            ob_neighbor_view_t *dst = &out->neighbors[out->neighbors_len++];
+                            memset(dst, 0, sizeof(*dst));
+                            err = neighbor_decode_view_general(sub, slen, 2u, &st, dst);
+                            if (err != OB_OK) {
+                                break;
+                            }
+                        }
+                        if (err == OB_OK && p != blen) {
+                            err = OB_ERR_TRAILING_BYTES;
+                        }
+                    }
+                }
+            }
+            break;
+        default:
+            err = ob_validate_value(data, len, pos, wt, 0, &st, &pos);
+            break;
+        }
+        if (err != OB_OK) {
+            return err;
+        }
+    }
     return OB_OK;
 }
 

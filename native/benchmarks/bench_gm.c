@@ -194,7 +194,53 @@ static uint64_t peer_checksum(const ob_peer_update_t *p) {
     return h;
 }
 
-static uint64_t peer_digest_light(const ob_peer_update_t *p) {
+static uint64_t mix_str_view(uint64_t h, const ob_str_view_t *s) {
+    h = mix_u64(h, (uint64_t)s->len);
+    uint64_t fnv = 14695981039346656037ULL;
+    for (size_t i = 0; i < s->len; i++) {
+        fnv ^= (uint64_t)(unsigned char)s->data[i];
+        fnv *= 1099511628211ULL;
+    }
+    return mix_u64(h, fnv);
+}
+
+static uint64_t peer_view_checksum(const ob_peer_update_view_t *p) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = mix_u64(h, p->asn);
+    h = mix_str_view(h, &p->router_id);
+    h = mix_u64(h, p->active ? 1ULL : 0ULL);
+    h = mix_u64(h, p->uptime_sec);
+    h = mix_u64(h, (uint64_t)(int64_t)p->rssi_dbm);
+    h = mix_u64(h, ob_f64_to_bits(p->cpu_load));
+    h = mix_u64(h, (uint64_t)p->tags_len);
+    for (size_t i = 0; i < p->tags_len; i++) {
+        h = mix_str_view(h, &p->tags[i]);
+    }
+    h = mix_u64(h, (uint64_t)p->prefixes_len);
+    for (size_t i = 0; i < p->prefixes_len; i++) {
+        h = mix_u64(h, p->prefixes[i]);
+    }
+    h = mix_u64(h, p->has_location ? 1ULL : 0ULL);
+    if (p->has_location) {
+        h = mix_str_view(h, &p->location.region);
+        h = mix_str_view(h, &p->location.datacenter);
+        h = mix_str_view(h, &p->location.city);
+        h = mix_u64(h, p->location.rack);
+        h = mix_u64(h, ob_f32_to_bits(p->location.latitude));
+        h = mix_u64(h, ob_f32_to_bits(p->location.longitude));
+    }
+    h = mix_u64(h, (uint64_t)p->neighbors_len);
+    for (size_t i = 0; i < p->neighbors_len; i++) {
+        h = mix_u64(h, p->neighbors[i].peer_asn);
+        h = mix_str_view(h, &p->neighbors[i].router);
+        h = mix_u64(h, p->neighbors[i].latency_us);
+        h = mix_u64(h, p->neighbors[i].established ? 1ULL : 0ULL);
+    }
+    h = mix_u64(h, p->sequence);
+    return h;
+}
+
+static uint64_t peer_view_digest_light(const ob_peer_update_view_t *p) {
     uint64_t d = (uint64_t)p->asn ^ p->router_id.len ^ (p->active ? 1ULL : 0ULL) ^ p->uptime_sec ^
                  (uint64_t)(int64_t)p->rssi_dbm ^ ob_f64_to_bits(p->cpu_load) ^ p->tags_len ^
                  p->prefixes_len ^ p->neighbors_len ^ p->sequence;
@@ -644,6 +690,265 @@ static bool pb_decode_peer_update(const uint8_t *buf, size_t len, ob_peer_update
         }
         default:
             ob_peer_update_free(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Symmetrical zero-copy Protobuf LEB128 view decoder (borrowed strings + stack arena). */
+static bool pb_decode_location_view(const uint8_t *buf, size_t len, ob_location_view_t *loc) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(buf, len, &pos, &tag)) {
+            return false;
+        }
+        uint32_t fn = (uint32_t)(tag >> 3);
+        uint32_t wt = (uint32_t)(tag & 7u);
+        if (fn >= 1u && fn <= 3u && wt == 2u) {
+            uint64_t slen = 0;
+            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
+                !ob_valid_utf8(buf + pos, (size_t)slen)) {
+                return false;
+            }
+            ob_str_view_t *dst = (fn == 1u)   ? &loc->region
+                                 : (fn == 2u) ? &loc->datacenter
+                                              : &loc->city;
+            dst->data = (const char *)(buf + pos);
+            dst->len = (size_t)slen;
+            pos += (size_t)slen;
+        } else if (fn == 4u && wt == 0u) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            loc->rack = (uint32_t)v;
+        } else if ((fn == 5u || fn == 6u) && wt == 5u) {
+            if (len - pos < 4u) {
+                return false;
+            }
+            float f = ob_bits_to_f32(ob_read_u32_le(buf + pos));
+            pos += 4u;
+            if (fn == 5u) {
+                loc->latitude = f;
+            } else {
+                loc->longitude = f;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pb_decode_neighbor_view(const uint8_t *buf, size_t len, ob_neighbor_view_t *nb) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(buf, len, &pos, &tag)) {
+            return false;
+        }
+        uint32_t fn = (uint32_t)(tag >> 3);
+        uint32_t wt = (uint32_t)(tag & 7u);
+        if (fn == 1u && wt == 0u) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            nb->peer_asn = (uint32_t)v;
+        } else if (fn == 2u && wt == 2u) {
+            uint64_t slen = 0;
+            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
+                !ob_valid_utf8(buf + pos, (size_t)slen)) {
+                return false;
+            }
+            nb->router.data = (const char *)(buf + pos);
+            nb->router.len = (size_t)slen;
+            pos += (size_t)slen;
+        } else if (fn == 3u && wt == 0u) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            nb->latency_us = (uint32_t)v;
+        } else if (fn == 4u && wt == 0u) {
+            uint64_t v = 0;
+            if (!pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            nb->established = (v != 0);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pb_decode_peer_update_view(const uint8_t *buf, size_t len, ob_arena_t *arena,
+                                       ob_peer_update_view_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t pos = 0;
+    size_t tags_cap = 0;
+    size_t pref_cap = 0;
+    size_t nb_cap = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(buf, len, &pos, &tag)) {
+            return false;
+        }
+        uint32_t fn = (uint32_t)(tag >> 3);
+        uint32_t wt = (uint32_t)(tag & 7u);
+        switch (fn) {
+        case 1u: {
+            uint64_t v = 0;
+            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            out->asn = (uint32_t)v;
+            break;
+        }
+        case 2u: {
+            uint64_t slen = 0;
+            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
+                !ob_valid_utf8(buf + pos, (size_t)slen)) {
+                return false;
+            }
+            out->router_id.data = (const char *)(buf + pos);
+            out->router_id.len = (size_t)slen;
+            pos += (size_t)slen;
+            break;
+        }
+        case 3u: {
+            uint64_t v = 0;
+            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            out->active = (v != 0);
+            break;
+        }
+        case 4u: {
+            uint64_t v = 0;
+            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            out->uptime_sec = v;
+            break;
+        }
+        case 5u: {
+            uint64_t v = 0;
+            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            out->rssi_dbm = (int32_t)ob_zigzag_decode(v);
+            break;
+        }
+        case 6u:
+            if (wt != 1u || len - pos < 8u) {
+                return false;
+            }
+            out->cpu_load = ob_bits_to_f64(ob_read_u64_le(buf + pos));
+            pos += 8u;
+            break;
+        case 7u: {
+            uint64_t slen = 0;
+            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
+                !ob_valid_utf8(buf + pos, (size_t)slen)) {
+                return false;
+            }
+            if (out->tags_len == tags_cap) {
+                size_t ncap = tags_cap == 0 ? 4u : tags_cap * 2u;
+                ob_str_view_t *next =
+                    (ob_str_view_t *)ob_arena_alloc(arena, ncap * sizeof(ob_str_view_t), 8u);
+                if (next == NULL) {
+                    return false;
+                }
+                if (out->tags_len > 0) {
+                    memcpy(next, out->tags, out->tags_len * sizeof(ob_str_view_t));
+                }
+                out->tags = next;
+                tags_cap = ncap;
+            }
+            out->tags[out->tags_len].data = (const char *)(buf + pos);
+            out->tags[out->tags_len].len = (size_t)slen;
+            out->tags_len++;
+            pos += (size_t)slen;
+            break;
+        }
+        case 8u: {
+            uint64_t blen = 0;
+            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
+                return false;
+            }
+            size_t end = pos + (size_t)blen;
+            while (pos < end) {
+                uint64_t v = 0;
+                if (!pb_read_varint(buf, end, &pos, &v)) {
+                    return false;
+                }
+                if (out->prefixes_len == pref_cap) {
+                    size_t ncap = pref_cap == 0 ? 8u : pref_cap * 2u;
+                    uint32_t *next = (uint32_t *)ob_arena_alloc(arena, ncap * sizeof(uint32_t), 4u);
+                    if (next == NULL) {
+                        return false;
+                    }
+                    if (out->prefixes_len > 0) {
+                        memcpy(next, out->prefixes, out->prefixes_len * sizeof(uint32_t));
+                    }
+                    out->prefixes = next;
+                    pref_cap = ncap;
+                }
+                out->prefixes[out->prefixes_len++] = (uint32_t)v;
+            }
+            break;
+        }
+        case 9u: {
+            uint64_t blen = 0;
+            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
+                return false;
+            }
+            out->has_location = true;
+            if (!pb_decode_location_view(buf + pos, (size_t)blen, &out->location)) {
+                return false;
+            }
+            pos += (size_t)blen;
+            break;
+        }
+        case 10u: {
+            uint64_t blen = 0;
+            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
+                return false;
+            }
+            if (out->neighbors_len == nb_cap) {
+                size_t ncap = nb_cap == 0 ? 4u : nb_cap * 2u;
+                ob_neighbor_view_t *next = (ob_neighbor_view_t *)ob_arena_alloc(
+                    arena, ncap * sizeof(ob_neighbor_view_t), 8u);
+                if (next == NULL) {
+                    return false;
+                }
+                if (out->neighbors_len > 0) {
+                    memcpy(next, out->neighbors, out->neighbors_len * sizeof(ob_neighbor_view_t));
+                }
+                out->neighbors = next;
+                nb_cap = ncap;
+            }
+            ob_neighbor_view_t *nb = &out->neighbors[out->neighbors_len++];
+            memset(nb, 0, sizeof(*nb));
+            if (!pb_decode_neighbor_view(buf + pos, (size_t)blen, nb)) {
+                return false;
+            }
+            pos += (size_t)blen;
+            break;
+        }
+        case 11u: {
+            uint64_t v = 0;
+            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
+                return false;
+            }
+            out->sequence = v;
+            break;
+        }
+        default:
             return false;
         }
     }
@@ -1113,6 +1418,281 @@ static bool js_decode_peer_update(const uint8_t *buf, size_t len, ob_peer_update
     }
 }
 
+static bool jc_read_str_view(js_cur_t *c, ob_str_view_t *dst) {
+    const char *p = NULL;
+    size_t slen = 0;
+    if (!jc_read_str_slice(c, &p, &slen) || !ob_valid_utf8((const uint8_t *)p, slen)) {
+        return false;
+    }
+    dst->data = p;
+    dst->len = slen;
+    return true;
+}
+
+static bool js_decode_peer_update_view(const uint8_t *buf, size_t len, ob_arena_t *arena,
+                                       ob_peer_update_view_t *out) {
+    memset(out, 0, sizeof(*out));
+    js_cur_t c = {(const char *)buf, len, 0};
+    if (!jc_expect(&c, '{')) {
+        return false;
+    }
+    for (;;) {
+        jc_ws(&c);
+        if (c.pos < c.len && c.s[c.pos] == '}') {
+            c.pos++;
+            return true;
+        }
+        const char *k = NULL;
+        size_t klen = 0;
+        if (!jc_read_str_slice(&c, &k, &klen) || !jc_expect(&c, ':')) {
+            return false;
+        }
+        if (klen == 3u && memcmp(k, "asn", 3u) == 0) {
+            uint64_t v = 0;
+            if (!jc_read_u64(&c, &v)) {
+                return false;
+            }
+            out->asn = (uint32_t)v;
+        } else if (klen == 9u && memcmp(k, "router_id", 9u) == 0) {
+            if (!jc_read_str_view(&c, &out->router_id)) {
+                return false;
+            }
+        } else if (klen == 6u && memcmp(k, "active", 6u) == 0) {
+            if (!jc_read_bool(&c, &out->active)) {
+                return false;
+            }
+        } else if (klen == 10u && memcmp(k, "uptime_sec", 10u) == 0) {
+            if (!jc_read_u64(&c, &out->uptime_sec)) {
+                return false;
+            }
+        } else if (klen == 8u && memcmp(k, "rssi_dbm", 8u) == 0) {
+            if (!jc_read_i32(&c, &out->rssi_dbm)) {
+                return false;
+            }
+        } else if (klen == 8u && memcmp(k, "cpu_load", 8u) == 0) {
+            if (!jc_read_f64(&c, &out->cpu_load)) {
+                return false;
+            }
+        } else if (klen == 4u && memcmp(k, "tags", 4u) == 0) {
+            if (!jc_expect(&c, '[')) {
+                return false;
+            }
+            size_t cap = 0;
+            jc_ws(&c);
+            if (c.pos < c.len && c.s[c.pos] == ']') {
+                c.pos++;
+            } else {
+                for (;;) {
+                    if (out->tags_len == cap) {
+                        size_t ncap = cap == 0 ? 4u : cap * 2u;
+                        ob_str_view_t *next = (ob_str_view_t *)ob_arena_alloc(
+                            arena, ncap * sizeof(ob_str_view_t), 8u);
+                        if (next == NULL) {
+                            return false;
+                        }
+                        if (out->tags_len > 0) {
+                            memcpy(next, out->tags, out->tags_len * sizeof(ob_str_view_t));
+                        }
+                        out->tags = next;
+                        cap = ncap;
+                    }
+                    if (!jc_read_str_view(&c, &out->tags[out->tags_len++])) {
+                        return false;
+                    }
+                    jc_ws(&c);
+                    if (c.pos < c.len && c.s[c.pos] == ']') {
+                        c.pos++;
+                        break;
+                    }
+                    if (!jc_expect(&c, ',')) {
+                        return false;
+                    }
+                }
+            }
+        } else if (klen == 8u && memcmp(k, "prefixes", 8u) == 0) {
+            if (!jc_expect(&c, '[')) {
+                return false;
+            }
+            size_t cap = 0;
+            jc_ws(&c);
+            if (c.pos < c.len && c.s[c.pos] == ']') {
+                c.pos++;
+            } else {
+                for (;;) {
+                    uint64_t v = 0;
+                    if (!jc_read_u64(&c, &v)) {
+                        return false;
+                    }
+                    if (out->prefixes_len == cap) {
+                        size_t ncap = cap == 0 ? 8u : cap * 2u;
+                        uint32_t *next =
+                            (uint32_t *)ob_arena_alloc(arena, ncap * sizeof(uint32_t), 4u);
+                        if (next == NULL) {
+                            return false;
+                        }
+                        if (out->prefixes_len > 0) {
+                            memcpy(next, out->prefixes, out->prefixes_len * sizeof(uint32_t));
+                        }
+                        out->prefixes = next;
+                        cap = ncap;
+                    }
+                    out->prefixes[out->prefixes_len++] = (uint32_t)v;
+                    jc_ws(&c);
+                    if (c.pos < c.len && c.s[c.pos] == ']') {
+                        c.pos++;
+                        break;
+                    }
+                    if (!jc_expect(&c, ',')) {
+                        return false;
+                    }
+                }
+            }
+        } else if (klen == 8u && memcmp(k, "location", 8u) == 0) {
+            out->has_location = true;
+            if (!jc_expect(&c, '{')) {
+                return false;
+            }
+            for (;;) {
+                jc_ws(&c);
+                if (c.pos < c.len && c.s[c.pos] == '}') {
+                    c.pos++;
+                    break;
+                }
+                const char *lk = NULL;
+                size_t lklen = 0;
+                if (!jc_read_str_slice(&c, &lk, &lklen) || !jc_expect(&c, ':')) {
+                    return false;
+                }
+                if (lklen == 6u && memcmp(lk, "region", 6u) == 0) {
+                    if (!jc_read_str_view(&c, &out->location.region)) {
+                        return false;
+                    }
+                } else if (lklen == 10u && memcmp(lk, "datacenter", 10u) == 0) {
+                    if (!jc_read_str_view(&c, &out->location.datacenter)) {
+                        return false;
+                    }
+                } else if (lklen == 4u && memcmp(lk, "city", 4u) == 0) {
+                    if (!jc_read_str_view(&c, &out->location.city)) {
+                        return false;
+                    }
+                } else if (lklen == 4u && memcmp(lk, "rack", 4u) == 0) {
+                    uint64_t v = 0;
+                    if (!jc_read_u64(&c, &v)) {
+                        return false;
+                    }
+                    out->location.rack = (uint32_t)v;
+                } else if (lklen == 8u && memcmp(lk, "latitude", 8u) == 0) {
+                    double d = 0.0;
+                    if (!jc_read_f64(&c, &d)) {
+                        return false;
+                    }
+                    out->location.latitude = (float)d;
+                } else if (lklen == 9u && memcmp(lk, "longitude", 9u) == 0) {
+                    double d = 0.0;
+                    if (!jc_read_f64(&c, &d)) {
+                        return false;
+                    }
+                    out->location.longitude = (float)d;
+                } else {
+                    return false;
+                }
+                jc_ws(&c);
+                if (c.pos < c.len && c.s[c.pos] == ',') {
+                    c.pos++;
+                }
+            }
+        } else if (klen == 9u && memcmp(k, "neighbors", 9u) == 0) {
+            if (!jc_expect(&c, '[')) {
+                return false;
+            }
+            size_t cap = 0;
+            jc_ws(&c);
+            if (c.pos < c.len && c.s[c.pos] == ']') {
+                c.pos++;
+            } else {
+                for (;;) {
+                    if (out->neighbors_len == cap) {
+                        size_t ncap = cap == 0 ? 4u : cap * 2u;
+                        ob_neighbor_view_t *next = (ob_neighbor_view_t *)ob_arena_alloc(
+                            arena, ncap * sizeof(ob_neighbor_view_t), 8u);
+                        if (next == NULL) {
+                            return false;
+                        }
+                        if (out->neighbors_len > 0) {
+                            memcpy(next, out->neighbors,
+                                   out->neighbors_len * sizeof(ob_neighbor_view_t));
+                        }
+                        out->neighbors = next;
+                        cap = ncap;
+                    }
+                    ob_neighbor_view_t *nb = &out->neighbors[out->neighbors_len++];
+                    memset(nb, 0, sizeof(*nb));
+                    if (!jc_expect(&c, '{')) {
+                        return false;
+                    }
+                    for (;;) {
+                        jc_ws(&c);
+                        if (c.pos < c.len && c.s[c.pos] == '}') {
+                            c.pos++;
+                            break;
+                        }
+                        const char *nk = NULL;
+                        size_t nklen = 0;
+                        if (!jc_read_str_slice(&c, &nk, &nklen) || !jc_expect(&c, ':')) {
+                            return false;
+                        }
+                        if (nklen == 8u && memcmp(nk, "peer_asn", 8u) == 0) {
+                            uint64_t v = 0;
+                            if (!jc_read_u64(&c, &v)) {
+                                return false;
+                            }
+                            nb->peer_asn = (uint32_t)v;
+                        } else if (nklen == 6u && memcmp(nk, "router", 6u) == 0) {
+                            if (!jc_read_str_view(&c, &nb->router)) {
+                                return false;
+                            }
+                        } else if (nklen == 10u && memcmp(nk, "latency_us", 10u) == 0) {
+                            uint64_t v = 0;
+                            if (!jc_read_u64(&c, &v)) {
+                                return false;
+                            }
+                            nb->latency_us = (uint32_t)v;
+                        } else if (nklen == 11u && memcmp(nk, "established", 11u) == 0) {
+                            if (!jc_read_bool(&c, &nb->established)) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                        jc_ws(&c);
+                        if (c.pos < c.len && c.s[c.pos] == ',') {
+                            c.pos++;
+                        }
+                    }
+                    jc_ws(&c);
+                    if (c.pos < c.len && c.s[c.pos] == ']') {
+                        c.pos++;
+                        break;
+                    }
+                    if (!jc_expect(&c, ',')) {
+                        return false;
+                    }
+                }
+            }
+        } else if (klen == 8u && memcmp(k, "sequence", 8u) == 0) {
+            if (!jc_read_u64(&c, &out->sequence)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        jc_ws(&c);
+        if (c.pos < c.len && c.s[c.pos] == ',') {
+            c.pos++;
+        }
+    }
+}
+
 /* =========================================================================
  * Benchmark Harness & Metadata Detection
  * ========================================================================= */
@@ -1303,32 +1883,47 @@ static void op_encode_json(void *v) {
 
 static void op_decode_omni(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (ob_peer_update_decode(c->omni_bytes.data, c->omni_bytes.len, &m) != OB_OK) {
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t m;
+    if (ob_peer_update_decode_view(c->omni_bytes.data, c->omni_bytes.len, &arena, &m) != OB_OK) {
         abort();
     }
-    sink_u64(peer_digest_light(&m));
-    ob_peer_update_free(&m);
+    sink_u64(peer_view_digest_light(&m));
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_decode_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!pb_decode_peer_update(c->pb_bytes.data, c->pb_bytes.len, &m)) {
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t m;
+    if (!pb_decode_peer_update_view(c->pb_bytes.data, c->pb_bytes.len, &arena, &m)) {
         abort();
     }
-    sink_u64(peer_digest_light(&m));
-    ob_peer_update_free(&m);
+    sink_u64(peer_view_digest_light(&m));
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_decode_json(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!js_decode_peer_update(c->json_bytes.data, c->json_bytes.len, &m)) {
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t m;
+    if (!js_decode_peer_update_view(c->json_bytes.data, c->json_bytes.len, &arena, &m)) {
         abort();
     }
-    sink_u64(peer_digest_light(&m));
-    ob_peer_update_free(&m);
+    sink_u64(peer_view_digest_light(&m));
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_lookup_omni(void *v) {
@@ -1347,24 +1942,36 @@ static void op_lookup_omni(void *v) {
 
 static void op_lookup_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!pb_decode_peer_update(c->pb_bytes.data, c->pb_bytes.len, &m) || !m.has_location ||
-        m.location.city.len != 9u || memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t m;
+    if (!pb_decode_peer_update_view(c->pb_bytes.data, c->pb_bytes.len, &arena, &m) ||
+        !m.has_location || m.location.city.len != 9u ||
+        memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
         abort();
     }
     sink_u64((uint64_t)m.location.city.len ^ (uint64_t)m.location.city.data[0]);
-    ob_peer_update_free(&m);
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_lookup_json(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!js_decode_peer_update(c->json_bytes.data, c->json_bytes.len, &m) || !m.has_location ||
-        m.location.city.len != 9u || memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
+    uint8_t stack_mem[1024];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ob_peer_update_view_t m;
+    if (!js_decode_peer_update_view(c->json_bytes.data, c->json_bytes.len, &arena, &m) ||
+        !m.has_location || m.location.city.len != 9u ||
+        memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
         abort();
     }
     sink_u64((uint64_t)m.location.city.len ^ (uint64_t)m.location.city.data[0]);
-    ob_peer_update_free(&m);
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_mutate_seq_omni(void *v) {
@@ -1570,6 +2177,32 @@ int main(void) {
         return 1;
     }
     ob_peer_update_free(&check);
+
+    /* Verify exact cross-format zero-copy view checksum equivalence across all 3 codecs */
+    {
+        uint8_t vbuf[1024];
+        ob_arena_t va;
+        ob_peer_update_view_t v;
+        ob_arena_init(&va, vbuf, sizeof(vbuf));
+        if (ob_peer_update_decode_view(ctx.omni_bytes.data, ctx.omni_bytes.len, &va, &v) != OB_OK ||
+            peer_view_checksum(&v) != want_csum) {
+            fprintf(stderr, "bench_gm: OmniBuf view checksum mismatch\n");
+            return 1;
+        }
+        ob_arena_reset(&va);
+        if (!pb_decode_peer_update_view(ctx.pb_bytes.data, ctx.pb_bytes.len, &va, &v) ||
+            peer_view_checksum(&v) != want_csum) {
+            fprintf(stderr, "bench_gm: Protobuf view checksum mismatch\n");
+            return 1;
+        }
+        ob_arena_reset(&va);
+        if (!js_decode_peer_update_view(ctx.json_bytes.data, ctx.json_bytes.len, &va, &v) ||
+            peer_view_checksum(&v) != want_csum) {
+            fprintf(stderr, "bench_gm: JSON view checksum mismatch\n");
+            return 1;
+        }
+        ob_arena_free(&va);
+    }
 
     /* Measure shifted and grown wire sizes + verify grown checksum */
     ob_buf_t s_omni, s_pb, s_js;

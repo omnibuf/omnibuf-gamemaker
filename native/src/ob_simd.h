@@ -70,6 +70,15 @@ static inline bool ob_is_ascii_swar(const uint8_t *p, size_t n) {
     if (i < n && n >= 8u) {
         return (ob_load_u64_unaligned(p + n - 8u) & 0x8080808080808080ULL) == 0ULL;
     }
+    if (i + 4u <= n) {
+        if ((ob_load_u32_unaligned(p + i) & 0x80808080u) != 0u) {
+            return false;
+        }
+        if (n > 4u) {
+            return (ob_load_u32_unaligned(p + n - 4u) & 0x80808080u) == 0u;
+        }
+        return true;
+    }
     for (; i < n; i++) {
         if (p[i] >= 0x80u) {
             return false;
@@ -99,6 +108,15 @@ static inline bool ob_all_valid_bools_swar(const uint8_t *p, size_t n) {
     if (i < n && n >= 8u) {
         return (ob_load_u64_unaligned(p + n - 8u) & 0xFEFEFEFEFEFEFEFEULL) == 0ULL;
     }
+    if (i + 4u <= n) {
+        if ((ob_load_u32_unaligned(p + i) & 0xFEFEFEFEu) != 0u) {
+            return false;
+        }
+        if (n > 4u) {
+            return (ob_load_u32_unaligned(p + n - 4u) & 0xFEFEFEFEu) == 0u;
+        }
+        return true;
+    }
     for (; i < n; i++) {
         if (p[i] > 1u) {
             return false;
@@ -114,6 +132,9 @@ static inline size_t ob_validate_1b_varints_swar(const uint8_t *p, size_t limit)
             break;
         }
         i += 8u;
+    }
+    if (i + 4u <= limit && (ob_load_u32_unaligned(p + i) & 0x01010101u) == 0x01010101u) {
+        i += 4u;
     }
     return i;
 }
@@ -136,6 +157,16 @@ static inline size_t ob_decode_1b_varints_u32_swar(const uint8_t *src, uint32_t 
         dst[i + 7u] = (uint32_t)((w >> 57) & 0x7Fu);
         i += 8u;
     }
+    if (i + 4u <= limit) {
+        uint32_t w = ob_load_u32_unaligned(src + i);
+        if ((w & 0x01010101u) == 0x01010101u) {
+            dst[i + 0u] = (w >> 1) & 0x7Fu;
+            dst[i + 1u] = (w >> 9) & 0x7Fu;
+            dst[i + 2u] = (w >> 17) & 0x7Fu;
+            dst[i + 3u] = (w >> 25) & 0x7Fu;
+            i += 4u;
+        }
+    }
     return i;
 }
 
@@ -151,6 +182,16 @@ static inline size_t ob_decode_1b_varints_i32_swar(const uint8_t *src, int32_t *
             dst[i + k] = (int32_t)((u >> 1) ^ (0u - (u & 1u)));
         }
         i += 8u;
+    }
+    if (i + 4u <= limit) {
+        uint32_t w = ob_load_u32_unaligned(src + i);
+        if ((w & 0x01010101u) == 0x01010101u) {
+            for (size_t k = 0; k < 4u; k++) {
+                uint32_t u = (w >> (k * 8u + 1u)) & 0x7Fu;
+                dst[i + k] = (int32_t)((u >> 1) ^ (0u - (u & 1u)));
+            }
+            i += 4u;
+        }
     }
     return i;
 }

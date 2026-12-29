@@ -199,6 +199,24 @@ static inline bool ob_hop_value_inline(const uint8_t *buf, size_t len, size_t po
     return true;
 }
 
+static inline bool ob_buf_ensure_fast(ob_buf_t *b, size_t additional) {
+    if (OB_LIKELY(!b->oom && additional <= b->cap - b->len)) {
+        return true;
+    }
+    return ob_buf_reserve(b, additional);
+}
+
+static inline void *ob_arena_alloc_fast(ob_arena_t *a, size_t size, size_t align) {
+    size_t mask = align - 1u;
+    size_t aligned = (a->pos + mask) & ~mask;
+    if (OB_LIKELY(aligned <= a->cap && size <= a->cap - aligned)) {
+        void *ptr = a->buf + aligned;
+        a->pos = aligned + size;
+        return ptr;
+    }
+    return ob_arena_alloc(a, size, align);
+}
+
 /* Internal Field #0 helpers shared between wire/blind/struct */
 ob_status_t ob_read_len_slice(const uint8_t *buf, size_t len, size_t pos, uint64_t min_len,
                               const uint8_t **slice_ptr, size_t *slice_len, size_t *next_pos);

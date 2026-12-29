@@ -354,6 +354,64 @@ ob_status_t ob_peer_update_decode(const uint8_t *data, size_t len, ob_peer_updat
 ob_status_t ob_peer_update_encode(const ob_peer_update_t *m, bool self_describing, ob_buf_t *out);
 ob_status_t ob_location_encode(const ob_location_t *loc, ob_buf_t *out);
 
+/* Stack-backed bump arena with tracked heap overflow for zero-malloc view decoding. */
+typedef struct ob_arena {
+    uint8_t *buf;
+    size_t pos;
+    size_t cap;
+    void **overflow;
+    size_t overflow_len;
+    size_t overflow_cap;
+} ob_arena_t;
+
+void ob_arena_init(ob_arena_t *a, uint8_t *backing, size_t backing_cap);
+void ob_arena_reset(ob_arena_t *a);
+void ob_arena_free(ob_arena_t *a);
+void *ob_arena_alloc(ob_arena_t *a, size_t size, size_t align);
+
+/* Zero-copy borrowed views into an OmniBuf packet buffer (valid while packet stays alive). */
+typedef struct ob_str_view {
+    const char *data;
+    size_t len;
+} ob_str_view_t;
+
+typedef struct ob_location_view {
+    ob_str_view_t region;
+    ob_str_view_t datacenter;
+    ob_str_view_t city;
+    uint32_t rack;
+    float latitude;
+    float longitude;
+} ob_location_view_t;
+
+typedef struct ob_neighbor_view {
+    uint32_t peer_asn;
+    ob_str_view_t router;
+    uint32_t latency_us;
+    bool established;
+} ob_neighbor_view_t;
+
+typedef struct ob_peer_update_view {
+    uint32_t asn;
+    ob_str_view_t router_id;
+    bool active;
+    uint64_t uptime_sec;
+    int32_t rssi_dbm;
+    double cpu_load;
+    ob_str_view_t *tags;
+    size_t tags_len;
+    uint32_t *prefixes;
+    size_t prefixes_len;
+    bool has_location;
+    ob_location_view_t location;
+    ob_neighbor_view_t *neighbors;
+    size_t neighbors_len;
+    uint64_t sequence;
+} ob_peer_update_view_t;
+
+ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena_t *arena,
+                                       ob_peer_update_view_t *out);
+
 void ob_test_all_types_free(ob_test_all_types_t *m);
 ob_status_t ob_test_all_types_decode(const uint8_t *data, size_t len, ob_test_all_types_t *out);
 ob_status_t ob_test_all_types_encode(const ob_test_all_types_t *m, bool self_describing,
