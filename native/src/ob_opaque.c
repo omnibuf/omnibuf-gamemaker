@@ -117,7 +117,7 @@ bool ob_opaque_find_two(const uint8_t *packet, size_t packet_len, uint32_t fnum_
 
 bool ob_opaque_get_u64(const uint8_t *packet, size_t packet_len, uint32_t field_num,
                        uint64_t *out) {
-    ob_opaque_field_t f;
+    ob_opaque_field_t f = {0};
     if (!ob_opaque_find_field(packet, packet_len, field_num, &f)) {
         return false;
     }
@@ -138,7 +138,7 @@ bool ob_opaque_get_u64(const uint8_t *packet, size_t packet_len, uint32_t field_
 
 bool ob_opaque_get_string(const uint8_t *packet, size_t packet_len, uint32_t field_num,
                           const uint8_t **ptr_out, size_t *len_out) {
-    ob_opaque_field_t f;
+    ob_opaque_field_t f = {0};
     if (!ob_opaque_find_field(packet, packet_len, field_num, &f)) {
         return false;
     }
@@ -163,7 +163,7 @@ bool ob_opaque_get_string(const uint8_t *packet, size_t packet_len, uint32_t fie
 
 bool ob_opaque_get_submsg(const uint8_t *packet, size_t packet_len, uint32_t field_num,
                           const uint8_t **ptr_out, size_t *len_out) {
-    ob_opaque_field_t f;
+    ob_opaque_field_t f = {0};
     if (!ob_opaque_find_field(packet, packet_len, field_num, &f)) {
         return false;
     }
@@ -290,7 +290,7 @@ ob_status_t ob_opaque_splice_submsg_field(const uint8_t *packet, size_t packet_l
     }
 
     /* Locate outer submessage span using fast header-hop while validating outer framing. */
-    ob_opaque_field_t outer;
+    ob_opaque_field_t outer = {0};
     bool has_outer = false;
     ob_status_t err = opaque_find_field_checked(packet, packet_len, outer_fnum, &outer, &has_outer);
     if (err != OB_OK) {
