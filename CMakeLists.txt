@@ -112,8 +112,30 @@ if(OMNIBUF_GM_BUILD_TESTS)
 endif()
 
 if(OMNIBUF_GM_BUILD_BENCH)
+  # Benchmark-only protobuf-c v1.5.2 runtime + generated PeerUpdate descriptors.
+  # Runtime targets (omnibuf_gm, omnibuf_gm_static, test_omnibuf_gm, conformance-gm)
+  # remain 100% zero-dependency.
+  add_library(omnibuf_gm_bench_protobuf_c STATIC
+    native/benchmarks/third_party/protobuf-c/protobuf-c.c
+    native/benchmarks/third_party/protobuf-c/peer.pb-c.c
+  )
+  set_target_properties(omnibuf_gm_bench_protobuf_c PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  target_include_directories(omnibuf_gm_bench_protobuf_c
+    SYSTEM PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/native/benchmarks/third_party/protobuf-c
+  )
+  if(MSVC)
+    target_compile_definitions(omnibuf_gm_bench_protobuf_c PRIVATE _CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(omnibuf_gm_bench_protobuf_c PRIVATE -O3 -DNDEBUG -w)
+  endif()
+
   add_executable(omnibuf_gm_bench native/benchmarks/bench_gm.c)
-  target_link_libraries(omnibuf_gm_bench PRIVATE omnibuf_gm_static)
+  target_link_libraries(omnibuf_gm_bench PRIVATE omnibuf_gm_static omnibuf_gm_bench_protobuf_c)
   omnibuf_gm_configure_target(omnibuf_gm_bench)
   if(NOT MSVC)
     target_compile_options(omnibuf_gm_bench PRIVATE -O3 -DNDEBUG)

@@ -13,22 +13,22 @@
       "results": [
         {
           "name": "OmniBuf (GameMaker C99)",
-          "nsPerOp": 122,
-          "opsPerSec": 8226771,
+          "nsPerOp": 120,
+          "opsPerSec": 8302730,
           "wireBytes": 358,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 370,
-          "opsPerSec": 2703210,
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 449,
+          "opsPerSec": 2227540,
           "wireBytes": 341
         },
         {
           "name": "JSON",
-          "nsPerOp": 2015,
-          "opsPerSec": 496368,
+          "nsPerOp": 2053,
+          "opsPerSec": 487158,
           "wireBytes": 821
         }
       ]
@@ -40,20 +40,20 @@
       "results": [
         {
           "name": "OmniBuf (GameMaker C99)",
-          "nsPerOp": 75,
-          "opsPerSec": 13301541,
+          "nsPerOp": 77,
+          "opsPerSec": 12985729,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 159,
-          "opsPerSec": 6295920
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 520,
+          "opsPerSec": 1923907
         },
         {
           "name": "JSON",
-          "nsPerOp": 760,
-          "opsPerSec": 1315879
+          "nsPerOp": 761,
+          "opsPerSec": 1314690
         }
       ]
     },
@@ -65,19 +65,19 @@
         {
           "name": "OmniBuf (GameMaker C99)",
           "nsPerOp": 48,
-          "opsPerSec": 20717830,
+          "opsPerSec": 20727386,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 159,
-          "opsPerSec": 6302700
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 516,
+          "opsPerSec": 1939010
         },
         {
           "name": "JSON",
-          "nsPerOp": 764,
-          "opsPerSec": 1309391
+          "nsPerOp": 763,
+          "opsPerSec": 1311351
         }
       ]
     },
@@ -88,20 +88,20 @@
       "results": [
         {
           "name": "OmniBuf (GameMaker C99)",
-          "nsPerOp": 69,
-          "opsPerSec": 14417941,
+          "nsPerOp": 70,
+          "opsPerSec": 14359727,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 805,
-          "opsPerSec": 1241843
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 962,
+          "opsPerSec": 1039413
         },
         {
           "name": "JSON",
-          "nsPerOp": 3123,
-          "opsPerSec": 320254
+          "nsPerOp": 3130,
+          "opsPerSec": 319488
         }
       ]
     },
@@ -112,22 +112,22 @@
       "results": [
         {
           "name": "OmniBuf (GameMaker C99)",
-          "nsPerOp": 683,
-          "opsPerSec": 1464402,
+          "nsPerOp": 910,
+          "opsPerSec": 1099312,
           "wireBytes": 39250,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 1101,
-          "opsPerSec": 908220,
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 3125,
+          "opsPerSec": 319969,
           "wireBytes": 39227
         },
         {
           "name": "JSON",
-          "nsPerOp": 81470,
-          "opsPerSec": 12274,
+          "nsPerOp": 82555,
+          "opsPerSec": 12113,
           "wireBytes": 39699
         }
       ]
@@ -139,22 +139,22 @@
       "results": [
         {
           "name": "OmniBuf (GameMaker C99)",
-          "nsPerOp": 354,
-          "opsPerSec": 2825256,
+          "nsPerOp": 376,
+          "opsPerSec": 2658969,
           "wireBytes": 21893,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 3974,
-          "opsPerSec": 251664,
+          "name": "Protobuf (protobuf-c)",
+          "nsPerOp": 5392,
+          "opsPerSec": 185471,
           "wireBytes": 21923
         },
         {
           "name": "JSON",
-          "nsPerOp": 54113,
-          "opsPerSec": 18480,
+          "nsPerOp": 54617,
+          "opsPerSec": 18309,
           "wireBytes": 23932
         }
       ]

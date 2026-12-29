@@ -335,7 +335,7 @@ def check_prose_rules(errors: list[str]) -> None:
         ("we're still paying for", "banned phrase"),
         ("still paying for", "banned phrase"),
     )
-    skip_dirs = {".git", "build", "build-san", "dist", "__pycache__"}
+    skip_dirs = {".git", "build", "build-san", "dist", "__pycache__", "third_party"}
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file():
             continue

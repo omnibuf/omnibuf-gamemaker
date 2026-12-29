@@ -6,6 +6,9 @@
 
 #include "omnibuf_gm.h"
 
+#define PROTOBUF_C__NO_DEPRECATED
+#include "peer.pb-c.h"
+
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -252,188 +255,156 @@ static uint64_t peer_view_digest_light(const ob_peer_update_view_t *p) {
 }
 
 /* =========================================================================
- * Protobuf LEB128 Wire Codec for PeerUpdate (341B canonical proto3)
+ * Protobuf (protobuf-c v1.5.2) Integration for PeerUpdate
  * ========================================================================= */
 
-static size_t pb_varint_size(uint64_t v) {
-    size_t n = 1u;
-    while (v >= 0x80u) {
-        v >>= 7;
-        n++;
+typedef struct pbc_peer_fixture {
+    Omnibuf__Bench__PeerUpdate msg;
+    Omnibuf__Bench__Location loc;
+    Omnibuf__Bench__Neighbor *neighbors_storage;
+    Omnibuf__Bench__Neighbor **neighbors_ptrs;
+    char **tag_ptrs;
+} pbc_peer_fixture_t;
+
+static void pbc_fixture_init(pbc_peer_fixture_t *f, const ob_peer_update_t *src) {
+    memset(f, 0, sizeof(*f));
+    omnibuf__bench__peer_update__init(&f->msg);
+    f->msg.asn = src->asn;
+    f->msg.router_id = src->router_id.data;
+    f->msg.active = src->active ? 1 : 0;
+    f->msg.uptime_sec = src->uptime_sec;
+    f->msg.rssi_dbm = src->rssi_dbm;
+    f->msg.cpu_load = src->cpu_load;
+
+    f->msg.n_tags = src->tags_len;
+    if (src->tags_len > 0) {
+        f->tag_ptrs = (char **)malloc(src->tags_len * sizeof(char *));
+        for (size_t i = 0; i < src->tags_len; i++) {
+            f->tag_ptrs[i] = src->tags[i].data;
+        }
+        f->msg.tags = f->tag_ptrs;
     }
-    return n;
+
+    f->msg.n_prefixes = src->prefixes_len;
+    f->msg.prefixes = src->prefixes;
+
+    if (src->has_location) {
+        omnibuf__bench__location__init(&f->loc);
+        f->loc.region = src->location.region.data;
+        f->loc.datacenter = src->location.datacenter.data;
+        f->loc.city = src->location.city.data;
+        f->loc.rack = src->location.rack;
+        f->loc.latitude = src->location.latitude;
+        f->loc.longitude = src->location.longitude;
+        f->msg.location = &f->loc;
+    }
+
+    f->msg.n_neighbors = src->neighbors_len;
+    if (src->neighbors_len > 0) {
+        f->neighbors_storage =
+            (Omnibuf__Bench__Neighbor *)malloc(src->neighbors_len * sizeof(*f->neighbors_storage));
+        f->neighbors_ptrs =
+            (Omnibuf__Bench__Neighbor **)malloc(src->neighbors_len * sizeof(*f->neighbors_ptrs));
+        for (size_t i = 0; i < src->neighbors_len; i++) {
+            omnibuf__bench__neighbor__init(&f->neighbors_storage[i]);
+            f->neighbors_storage[i].peer_asn = src->neighbors[i].peer_asn;
+            f->neighbors_storage[i].router = src->neighbors[i].router.data;
+            f->neighbors_storage[i].latency_us = src->neighbors[i].latency_us;
+            f->neighbors_storage[i].established = src->neighbors[i].established ? 1 : 0;
+            f->neighbors_ptrs[i] = &f->neighbors_storage[i];
+        }
+        f->msg.neighbors = f->neighbors_ptrs;
+    }
+
+    f->msg.sequence = src->sequence;
 }
 
-static void pb_write_varint(ob_buf_t *b, uint64_t v) {
-    uint8_t tmp[10];
-    size_t n = 0;
-    while (v >= 0x80u) {
-        tmp[n++] = (uint8_t)((v & 0x7Fu) | 0x80u);
-        v >>= 7;
-    }
-    tmp[n++] = (uint8_t)v;
-    (void)ob_buf_append(b, tmp, n);
+static void pbc_fixture_free(pbc_peer_fixture_t *f) {
+    free(f->neighbors_storage);
+    free(f->neighbors_ptrs);
+    free(f->tag_ptrs);
+    memset(f, 0, sizeof(*f));
 }
 
-static bool pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out) {
-    uint64_t v = 0;
-    unsigned shift = 0;
-    while (*pos < len && shift < 64u) {
-        uint8_t byte = buf[(*pos)++];
-        v |= (uint64_t)(byte & 0x7Fu) << shift;
-        if ((byte & 0x80u) == 0) {
-            *out = v;
-            return true;
-        }
-        shift += 7u;
-    }
-    return false;
+static void *pbc_arena_alloc(void *allocator_data, size_t size) {
+    return ob_arena_alloc((ob_arena_t *)allocator_data, size, 8u);
 }
 
-static size_t pb_location_size(const ob_location_t *loc) {
-    size_t sz = 0;
-    if (loc->region.len > 0) {
-        sz += 1u + pb_varint_size(loc->region.len) + loc->region.len;
-    }
-    if (loc->datacenter.len > 0) {
-        sz += 1u + pb_varint_size(loc->datacenter.len) + loc->datacenter.len;
-    }
-    if (loc->city.len > 0) {
-        sz += 1u + pb_varint_size(loc->city.len) + loc->city.len;
-    }
-    if (loc->rack != 0) {
-        sz += 1u + pb_varint_size(loc->rack);
-    }
-    if (ob_f32_to_bits(loc->latitude) != 0) {
-        sz += 1u + 4u;
-    }
-    if (ob_f32_to_bits(loc->longitude) != 0) {
-        sz += 1u + 4u;
-    }
-    return sz;
+static void pbc_arena_free(void *allocator_data, void *pointer) {
+    (void)allocator_data;
+    (void)pointer;
 }
 
-static size_t pb_neighbor_size(const ob_neighbor_t *nb) {
-    size_t sz = 0;
-    if (nb->peer_asn != 0) {
-        sz += 1u + pb_varint_size(nb->peer_asn);
-    }
-    if (nb->router.len > 0) {
-        sz += 1u + pb_varint_size(nb->router.len) + nb->router.len;
-    }
-    if (nb->latency_us != 0) {
-        sz += 1u + pb_varint_size(nb->latency_us);
-    }
-    if (nb->established) {
-        sz += 2u;
-    }
-    return sz;
+static void pbc_pack_to_buf(const Omnibuf__Bench__PeerUpdate *msg, ob_buf_t *out) {
+    size_t sz = omnibuf__bench__peer_update__get_packed_size(msg);
+    (void)ob_buf_reserve(out, sz);
+    out->len = omnibuf__bench__peer_update__pack(msg, out->data);
 }
 
-static void pb_encode_peer_update(const ob_peer_update_t *p, ob_buf_t *out) {
-    if (p->asn != 0) {
-        pb_write_varint(out, (1u << 3) | 0u);
-        pb_write_varint(out, p->asn);
+static uint64_t mix_cstr(uint64_t h, const char *s) {
+    size_t len = (s != NULL) ? strlen(s) : 0u;
+    h = mix_u64(h, (uint64_t)len);
+    uint64_t fnv = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        fnv ^= (uint64_t)(unsigned char)s[i];
+        fnv *= 1099511628211ULL;
     }
-    if (p->router_id.len > 0) {
-        pb_write_varint(out, (2u << 3) | 2u);
-        pb_write_varint(out, p->router_id.len);
-        (void)ob_buf_append(out, p->router_id.data, p->router_id.len);
-    }
-    if (p->active) {
-        pb_write_varint(out, (3u << 3) | 0u);
-        (void)ob_buf_push(out, 1u);
-    }
-    if (p->uptime_sec != 0) {
-        pb_write_varint(out, (4u << 3) | 0u);
-        pb_write_varint(out, p->uptime_sec);
-    }
-    if (p->rssi_dbm != 0) {
-        pb_write_varint(out, (5u << 3) | 0u);
-        pb_write_varint(out, ob_zigzag_encode((int64_t)p->rssi_dbm));
-    }
-    if (ob_f64_to_bits(p->cpu_load) != 0) {
-        pb_write_varint(out, (6u << 3) | 1u);
-        (void)ob_buf_append_f64_le(out, p->cpu_load);
-    }
-    for (size_t i = 0; i < p->tags_len; i++) {
-        pb_write_varint(out, (7u << 3) | 2u);
-        pb_write_varint(out, p->tags[i].len);
-        (void)ob_buf_append(out, p->tags[i].data, p->tags[i].len);
-    }
-    if (p->prefixes_len > 0) {
-        size_t packed_len = 0;
-        for (size_t i = 0; i < p->prefixes_len; i++) {
-            packed_len += pb_varint_size(p->prefixes[i]);
-        }
-        pb_write_varint(out, (8u << 3) | 2u);
-        pb_write_varint(out, packed_len);
-        for (size_t i = 0; i < p->prefixes_len; i++) {
-            pb_write_varint(out, p->prefixes[i]);
-        }
-    }
-    if (p->has_location) {
-        size_t lsz = pb_location_size(&p->location);
-        pb_write_varint(out, (9u << 3) | 2u);
-        pb_write_varint(out, lsz);
-        if (p->location.region.len > 0) {
-            pb_write_varint(out, (1u << 3) | 2u);
-            pb_write_varint(out, p->location.region.len);
-            (void)ob_buf_append(out, p->location.region.data, p->location.region.len);
-        }
-        if (p->location.datacenter.len > 0) {
-            pb_write_varint(out, (2u << 3) | 2u);
-            pb_write_varint(out, p->location.datacenter.len);
-            (void)ob_buf_append(out, p->location.datacenter.data, p->location.datacenter.len);
-        }
-        if (p->location.city.len > 0) {
-            pb_write_varint(out, (3u << 3) | 2u);
-            pb_write_varint(out, p->location.city.len);
-            (void)ob_buf_append(out, p->location.city.data, p->location.city.len);
-        }
-        if (p->location.rack != 0) {
-            pb_write_varint(out, (4u << 3) | 0u);
-            pb_write_varint(out, p->location.rack);
-        }
-        if (ob_f32_to_bits(p->location.latitude) != 0) {
-            pb_write_varint(out, (5u << 3) | 5u);
-            (void)ob_buf_append_f32_le(out, p->location.latitude);
-        }
-        if (ob_f32_to_bits(p->location.longitude) != 0) {
-            pb_write_varint(out, (6u << 3) | 5u);
-            (void)ob_buf_append_f32_le(out, p->location.longitude);
-        }
-    }
-    for (size_t i = 0; i < p->neighbors_len; i++) {
-        const ob_neighbor_t *nb = &p->neighbors[i];
-        size_t nsz = pb_neighbor_size(nb);
-        pb_write_varint(out, (10u << 3) | 2u);
-        pb_write_varint(out, nsz);
-        if (nb->peer_asn != 0) {
-            pb_write_varint(out, (1u << 3) | 0u);
-            pb_write_varint(out, nb->peer_asn);
-        }
-        if (nb->router.len > 0) {
-            pb_write_varint(out, (2u << 3) | 2u);
-            pb_write_varint(out, nb->router.len);
-            (void)ob_buf_append(out, nb->router.data, nb->router.len);
-        }
-        if (nb->latency_us != 0) {
-            pb_write_varint(out, (3u << 3) | 0u);
-            pb_write_varint(out, nb->latency_us);
-        }
-        if (nb->established) {
-            pb_write_varint(out, (4u << 3) | 0u);
-            (void)ob_buf_push(out, 1u);
-        }
-    }
-    if (p->sequence != 0) {
-        pb_write_varint(out, (11u << 3) | 0u);
-        pb_write_varint(out, p->sequence);
-    }
+    return mix_u64(h, fnv);
 }
 
-static bool pb_set_str(ob_str_t *dst, const uint8_t *src, size_t len) {
+static uint64_t pbc_peer_checksum(const Omnibuf__Bench__PeerUpdate *p) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = mix_u64(h, p->asn);
+    h = mix_cstr(h, p->router_id);
+    h = mix_u64(h, p->active ? 1ULL : 0ULL);
+    h = mix_u64(h, p->uptime_sec);
+    h = mix_u64(h, (uint64_t)(int64_t)p->rssi_dbm);
+    h = mix_u64(h, ob_f64_to_bits(p->cpu_load));
+    h = mix_u64(h, (uint64_t)p->n_tags);
+    for (size_t i = 0; i < p->n_tags; i++) {
+        h = mix_cstr(h, p->tags[i]);
+    }
+    h = mix_u64(h, (uint64_t)p->n_prefixes);
+    for (size_t i = 0; i < p->n_prefixes; i++) {
+        h = mix_u64(h, p->prefixes[i]);
+    }
+    h = mix_u64(h, (p->location != NULL) ? 1ULL : 0ULL);
+    if (p->location != NULL) {
+        h = mix_cstr(h, p->location->region);
+        h = mix_cstr(h, p->location->datacenter);
+        h = mix_cstr(h, p->location->city);
+        h = mix_u64(h, p->location->rack);
+        h = mix_u64(h, ob_f32_to_bits(p->location->latitude));
+        h = mix_u64(h, ob_f32_to_bits(p->location->longitude));
+    }
+    h = mix_u64(h, (uint64_t)p->n_neighbors);
+    for (size_t i = 0; i < p->n_neighbors; i++) {
+        h = mix_u64(h, p->neighbors[i]->peer_asn);
+        h = mix_cstr(h, p->neighbors[i]->router);
+        h = mix_u64(h, p->neighbors[i]->latency_us);
+        h = mix_u64(h, p->neighbors[i]->established ? 1ULL : 0ULL);
+    }
+    h = mix_u64(h, p->sequence);
+    return h;
+}
+
+static uint64_t pbc_peer_digest_light(const Omnibuf__Bench__PeerUpdate *p) {
+    uint64_t d = (uint64_t)p->asn ^ strlen(p->router_id) ^ (p->active ? 1ULL : 0ULL) ^
+                 p->uptime_sec ^ (uint64_t)(int64_t)p->rssi_dbm ^ ob_f64_to_bits(p->cpu_load) ^
+                 (uint64_t)p->n_tags ^ (uint64_t)p->n_prefixes ^ (uint64_t)p->n_neighbors ^
+                 p->sequence;
+    if (p->location != NULL) {
+        d ^= strlen(p->location->region) ^ strlen(p->location->datacenter) ^
+             strlen(p->location->city) ^ (uint64_t)p->location->rack;
+    }
+    return d;
+}
+
+/* =========================================================================
+ * JSON Codec for PeerUpdate
+ * ========================================================================= */
+
+static bool js_set_str(ob_str_t *dst, const uint8_t *src, size_t len) {
     if (!ob_valid_utf8(src, len)) {
         return false;
     }
@@ -448,516 +419,6 @@ static bool pb_set_str(ob_str_t *dst, const uint8_t *src, size_t len) {
     dst->len = len;
     return true;
 }
-
-static bool pb_decode_location(const uint8_t *buf, size_t len, ob_location_t *loc) {
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        if (fn >= 1u && fn <= 3u && wt == 2u) {
-            uint64_t slen = 0;
-            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos) {
-                return false;
-            }
-            ob_str_t *dst = (fn == 1u) ? &loc->region : (fn == 2u) ? &loc->datacenter : &loc->city;
-            if (!pb_set_str(dst, buf + pos, (size_t)slen)) {
-                return false;
-            }
-            pos += (size_t)slen;
-        } else if (fn == 4u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            loc->rack = (uint32_t)v;
-        } else if ((fn == 5u || fn == 6u) && wt == 5u) {
-            if (len - pos < 4u) {
-                return false;
-            }
-            float f = ob_bits_to_f32(ob_read_u32_le(buf + pos));
-            pos += 4u;
-            if (fn == 5u) {
-                loc->latitude = f;
-            } else {
-                loc->longitude = f;
-            }
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool pb_decode_neighbor(const uint8_t *buf, size_t len, ob_neighbor_t *nb) {
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        if (fn == 1u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->peer_asn = (uint32_t)v;
-        } else if (fn == 2u && wt == 2u) {
-            uint64_t slen = 0;
-            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos) {
-                return false;
-            }
-            if (!pb_set_str(&nb->router, buf + pos, (size_t)slen)) {
-                return false;
-            }
-            pos += (size_t)slen;
-        } else if (fn == 3u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->latency_us = (uint32_t)v;
-        } else if (fn == 4u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->established = (v != 0);
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool pb_decode_peer_update(const uint8_t *buf, size_t len, ob_peer_update_t *out) {
-    memset(out, 0, sizeof(*out));
-    size_t pos = 0;
-    size_t tags_cap = 0;
-    size_t pref_cap = 0;
-    size_t nb_cap = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            ob_peer_update_free(out);
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        switch (fn) {
-        case 1u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->asn = (uint32_t)v;
-            break;
-        }
-        case 2u: {
-            uint64_t slen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
-                !pb_set_str(&out->router_id, buf + pos, (size_t)slen)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            pos += (size_t)slen;
-            break;
-        }
-        case 3u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->active = (v != 0);
-            break;
-        }
-        case 4u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->uptime_sec = v;
-            break;
-        }
-        case 5u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->rssi_dbm = (int32_t)ob_zigzag_decode(v);
-            break;
-        }
-        case 6u:
-            if (wt != 1u || len - pos < 8u) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->cpu_load = ob_bits_to_f64(ob_read_u64_le(buf + pos));
-            pos += 8u;
-            break;
-        case 7u: {
-            uint64_t slen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            if (out->tags_len == tags_cap) {
-                tags_cap = tags_cap == 0 ? 8u : tags_cap * 2u;
-                out->tags = (ob_str_t *)realloc(out->tags, tags_cap * sizeof(ob_str_t));
-            }
-            out->tags[out->tags_len].data = NULL;
-            out->tags[out->tags_len].len = 0;
-            if (!pb_set_str(&out->tags[out->tags_len], buf + pos, (size_t)slen)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->tags_len++;
-            pos += (size_t)slen;
-            break;
-        }
-        case 8u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            size_t end = pos + (size_t)blen;
-            while (pos < end) {
-                uint64_t v = 0;
-                if (!pb_read_varint(buf, end, &pos, &v)) {
-                    ob_peer_update_free(out);
-                    return false;
-                }
-                if (out->prefixes_len == pref_cap) {
-                    pref_cap = pref_cap == 0 ? 8u : pref_cap * 2u;
-                    out->prefixes = (uint32_t *)realloc(out->prefixes, pref_cap * sizeof(uint32_t));
-                }
-                out->prefixes[out->prefixes_len++] = (uint32_t)v;
-            }
-            break;
-        }
-        case 9u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->has_location = true;
-            if (!pb_decode_location(buf + pos, (size_t)blen, &out->location)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            pos += (size_t)blen;
-            break;
-        }
-        case 10u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            if (out->neighbors_len == nb_cap) {
-                nb_cap = nb_cap == 0 ? 8u : nb_cap * 2u;
-                out->neighbors =
-                    (ob_neighbor_t *)realloc(out->neighbors, nb_cap * sizeof(ob_neighbor_t));
-            }
-            ob_neighbor_t *nb = &out->neighbors[out->neighbors_len++];
-            memset(nb, 0, sizeof(*nb));
-            if (!pb_decode_neighbor(buf + pos, (size_t)blen, nb)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            pos += (size_t)blen;
-            break;
-        }
-        case 11u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                ob_peer_update_free(out);
-                return false;
-            }
-            out->sequence = v;
-            break;
-        }
-        default:
-            ob_peer_update_free(out);
-            return false;
-        }
-    }
-    return true;
-}
-
-/* Symmetrical zero-copy Protobuf LEB128 view decoder (borrowed strings + stack arena). */
-static bool pb_decode_location_view(const uint8_t *buf, size_t len, ob_location_view_t *loc) {
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        if (fn >= 1u && fn <= 3u && wt == 2u) {
-            uint64_t slen = 0;
-            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
-                !ob_valid_utf8(buf + pos, (size_t)slen)) {
-                return false;
-            }
-            ob_str_view_t *dst = (fn == 1u)   ? &loc->region
-                                 : (fn == 2u) ? &loc->datacenter
-                                              : &loc->city;
-            dst->data = (const char *)(buf + pos);
-            dst->len = (size_t)slen;
-            pos += (size_t)slen;
-        } else if (fn == 4u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            loc->rack = (uint32_t)v;
-        } else if ((fn == 5u || fn == 6u) && wt == 5u) {
-            if (len - pos < 4u) {
-                return false;
-            }
-            float f = ob_bits_to_f32(ob_read_u32_le(buf + pos));
-            pos += 4u;
-            if (fn == 5u) {
-                loc->latitude = f;
-            } else {
-                loc->longitude = f;
-            }
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool pb_decode_neighbor_view(const uint8_t *buf, size_t len, ob_neighbor_view_t *nb) {
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        if (fn == 1u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->peer_asn = (uint32_t)v;
-        } else if (fn == 2u && wt == 2u) {
-            uint64_t slen = 0;
-            if (!pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
-                !ob_valid_utf8(buf + pos, (size_t)slen)) {
-                return false;
-            }
-            nb->router.data = (const char *)(buf + pos);
-            nb->router.len = (size_t)slen;
-            pos += (size_t)slen;
-        } else if (fn == 3u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->latency_us = (uint32_t)v;
-        } else if (fn == 4u && wt == 0u) {
-            uint64_t v = 0;
-            if (!pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            nb->established = (v != 0);
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool pb_decode_peer_update_view(const uint8_t *buf, size_t len, ob_arena_t *arena,
-                                       ob_peer_update_view_t *out) {
-    memset(out, 0, sizeof(*out));
-    size_t pos = 0;
-    size_t tags_cap = 0;
-    size_t pref_cap = 0;
-    size_t nb_cap = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!pb_read_varint(buf, len, &pos, &tag)) {
-            return false;
-        }
-        uint32_t fn = (uint32_t)(tag >> 3);
-        uint32_t wt = (uint32_t)(tag & 7u);
-        switch (fn) {
-        case 1u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            out->asn = (uint32_t)v;
-            break;
-        }
-        case 2u: {
-            uint64_t slen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
-                !ob_valid_utf8(buf + pos, (size_t)slen)) {
-                return false;
-            }
-            out->router_id.data = (const char *)(buf + pos);
-            out->router_id.len = (size_t)slen;
-            pos += (size_t)slen;
-            break;
-        }
-        case 3u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            out->active = (v != 0);
-            break;
-        }
-        case 4u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            out->uptime_sec = v;
-            break;
-        }
-        case 5u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            out->rssi_dbm = (int32_t)ob_zigzag_decode(v);
-            break;
-        }
-        case 6u:
-            if (wt != 1u || len - pos < 8u) {
-                return false;
-            }
-            out->cpu_load = ob_bits_to_f64(ob_read_u64_le(buf + pos));
-            pos += 8u;
-            break;
-        case 7u: {
-            uint64_t slen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &slen) || slen > len - pos ||
-                !ob_valid_utf8(buf + pos, (size_t)slen)) {
-                return false;
-            }
-            if (out->tags_len == tags_cap) {
-                size_t ncap = tags_cap == 0 ? 4u : tags_cap * 2u;
-                ob_str_view_t *next =
-                    (ob_str_view_t *)ob_arena_alloc(arena, ncap * sizeof(ob_str_view_t), 8u);
-                if (next == NULL) {
-                    return false;
-                }
-                if (out->tags_len > 0) {
-                    memcpy(next, out->tags, out->tags_len * sizeof(ob_str_view_t));
-                }
-                out->tags = next;
-                tags_cap = ncap;
-            }
-            out->tags[out->tags_len].data = (const char *)(buf + pos);
-            out->tags[out->tags_len].len = (size_t)slen;
-            out->tags_len++;
-            pos += (size_t)slen;
-            break;
-        }
-        case 8u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                return false;
-            }
-            size_t end = pos + (size_t)blen;
-            while (pos < end) {
-                uint64_t v = 0;
-                if (!pb_read_varint(buf, end, &pos, &v)) {
-                    return false;
-                }
-                if (out->prefixes_len == pref_cap) {
-                    size_t ncap = pref_cap == 0 ? 8u : pref_cap * 2u;
-                    uint32_t *next = (uint32_t *)ob_arena_alloc(arena, ncap * sizeof(uint32_t), 4u);
-                    if (next == NULL) {
-                        return false;
-                    }
-                    if (out->prefixes_len > 0) {
-                        memcpy(next, out->prefixes, out->prefixes_len * sizeof(uint32_t));
-                    }
-                    out->prefixes = next;
-                    pref_cap = ncap;
-                }
-                out->prefixes[out->prefixes_len++] = (uint32_t)v;
-            }
-            break;
-        }
-        case 9u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                return false;
-            }
-            out->has_location = true;
-            if (!pb_decode_location_view(buf + pos, (size_t)blen, &out->location)) {
-                return false;
-            }
-            pos += (size_t)blen;
-            break;
-        }
-        case 10u: {
-            uint64_t blen = 0;
-            if (wt != 2u || !pb_read_varint(buf, len, &pos, &blen) || blen > len - pos) {
-                return false;
-            }
-            if (out->neighbors_len == nb_cap) {
-                size_t ncap = nb_cap == 0 ? 4u : nb_cap * 2u;
-                ob_neighbor_view_t *next = (ob_neighbor_view_t *)ob_arena_alloc(
-                    arena, ncap * sizeof(ob_neighbor_view_t), 8u);
-                if (next == NULL) {
-                    return false;
-                }
-                if (out->neighbors_len > 0) {
-                    memcpy(next, out->neighbors, out->neighbors_len * sizeof(ob_neighbor_view_t));
-                }
-                out->neighbors = next;
-                nb_cap = ncap;
-            }
-            ob_neighbor_view_t *nb = &out->neighbors[out->neighbors_len++];
-            memset(nb, 0, sizeof(*nb));
-            if (!pb_decode_neighbor_view(buf + pos, (size_t)blen, nb)) {
-                return false;
-            }
-            pos += (size_t)blen;
-            break;
-        }
-        case 11u: {
-            uint64_t v = 0;
-            if (wt != 0u || !pb_read_varint(buf, len, &pos, &v)) {
-                return false;
-            }
-            out->sequence = v;
-            break;
-        }
-        default:
-            return false;
-        }
-    }
-    return true;
-}
-
-/* =========================================================================
- * JSON Codec for PeerUpdate
- * ========================================================================= */
 
 static void js_append_escaped(ob_buf_t *out, const ob_str_t *s) {
     (void)ob_buf_push(out, '"');
@@ -1096,7 +557,7 @@ static bool jc_read_str_alloc(js_cur_t *c, ob_str_t *dst) {
     if (!jc_read_str_slice(c, &p, &slen)) {
         return false;
     }
-    return pb_set_str(dst, (const uint8_t *)p, slen);
+    return js_set_str(dst, (const uint8_t *)p, slen);
 }
 
 static bool jc_read_u64(js_cur_t *c, uint64_t *out) {
@@ -1849,6 +1310,9 @@ static const char *detect_arch(void) {
 typedef struct bench_ctx {
     const ob_peer_update_t *sample;
     const ob_peer_update_t *shifted;
+    pbc_peer_fixture_t pb_sample;
+    pbc_peer_fixture_t pb_shifted;
+    pbc_peer_fixture_t pb_r32;
     ob_buf_t omni_bytes;
     ob_buf_t pb_bytes;
     ob_buf_t json_bytes;
@@ -1869,8 +1333,7 @@ static void op_encode_omni(void *v) {
 
 static void op_encode_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_buf_reset(&c->scratch);
-    pb_encode_peer_update(c->sample, &c->scratch);
+    pbc_pack_to_buf(&c->pb_sample.msg, &c->scratch);
     sink_buf(&c->scratch);
 }
 
@@ -1898,14 +1361,16 @@ static void op_decode_omni(void *v) {
 
 static void op_decode_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    uint8_t stack_mem[1024];
+    uint8_t stack_mem[2048];
     ob_arena_t arena;
     ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
-    ob_peer_update_view_t m;
-    if (!pb_decode_peer_update_view(c->pb_bytes.data, c->pb_bytes.len, &arena, &m)) {
+    ProtobufCAllocator alloc = {pbc_arena_alloc, pbc_arena_free, &arena};
+    Omnibuf__Bench__PeerUpdate *m =
+        omnibuf__bench__peer_update__unpack(&alloc, c->pb_bytes.len, c->pb_bytes.data);
+    if (m == NULL) {
         abort();
     }
-    sink_u64(peer_view_digest_light(&m));
+    sink_u64(pbc_peer_digest_light(m));
     if (arena.overflow_len > 0) {
         ob_arena_free(&arena);
     }
@@ -1942,16 +1407,16 @@ static void op_lookup_omni(void *v) {
 
 static void op_lookup_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    uint8_t stack_mem[1024];
+    uint8_t stack_mem[2048];
     ob_arena_t arena;
     ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
-    ob_peer_update_view_t m;
-    if (!pb_decode_peer_update_view(c->pb_bytes.data, c->pb_bytes.len, &arena, &m) ||
-        !m.has_location || m.location.city.len != 9u ||
-        memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
+    ProtobufCAllocator alloc = {pbc_arena_alloc, pbc_arena_free, &arena};
+    Omnibuf__Bench__PeerUpdate *m =
+        omnibuf__bench__peer_update__unpack(&alloc, c->pb_bytes.len, c->pb_bytes.data);
+    if (m == NULL || m->location == NULL || strcmp(m->location->city, "Frankfurt") != 0) {
         abort();
     }
-    sink_u64((uint64_t)m.location.city.len ^ (uint64_t)m.location.city.data[0]);
+    sink_u64((uint64_t)strlen(m->location->city) ^ (uint64_t)(unsigned char)m->location->city[0]);
     if (arena.overflow_len > 0) {
         ob_arena_free(&arena);
     }
@@ -2025,16 +1490,21 @@ static void op_mutate_seq_omni(void *v) {
 
 static void op_mutate_seq_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!pb_decode_peer_update(c->pb_bytes.data, c->pb_bytes.len, &m) || !m.has_location ||
-        m.location.city.len != 9u || memcmp(m.location.city.data, "Frankfurt", 9u) != 0) {
+    uint8_t stack_mem[2048];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ProtobufCAllocator alloc = {pbc_arena_alloc, pbc_arena_free, &arena};
+    Omnibuf__Bench__PeerUpdate *m =
+        omnibuf__bench__peer_update__unpack(&alloc, c->pb_bytes.len, c->pb_bytes.data);
+    if (m == NULL || m->location == NULL || strcmp(m->location->city, "Frankfurt") != 0) {
         abort();
     }
-    m.sequence += 1ULL;
-    ob_buf_reset(&c->scratch);
-    pb_encode_peer_update(&m, &c->scratch);
+    m->sequence += 1ULL;
+    pbc_pack_to_buf(m, &c->scratch);
     sink_buf(&c->scratch);
-    ob_peer_update_free(&m);
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_mutate_seq_json(void *v) {
@@ -2060,8 +1530,7 @@ static void op_shift_omni(void *v) {
 
 static void op_shift_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_buf_reset(&c->scratch);
-    pb_encode_peer_update(c->shifted, &c->scratch);
+    pbc_pack_to_buf(&c->pb_shifted.msg, &c->scratch);
     sink_buf(&c->scratch);
 }
 
@@ -2085,16 +1554,21 @@ static void op_grow_omni(void *v) {
 
 static void op_grow_pb(void *v) {
     bench_ctx_t *c = (bench_ctx_t *)v;
-    ob_peer_update_t m;
-    if (!pb_decode_peer_update(c->r32_pb.data, c->r32_pb.len, &m) || !m.has_location) {
+    uint8_t stack_mem[8192];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_mem, sizeof(stack_mem));
+    ProtobufCAllocator alloc = {pbc_arena_alloc, pbc_arena_free, &arena};
+    Omnibuf__Bench__PeerUpdate *m =
+        omnibuf__bench__peer_update__unpack(&alloc, c->r32_pb.len, c->r32_pb.data);
+    if (m == NULL || m->location == NULL) {
         abort();
     }
-    free(m.location.datacenter.data);
-    m.location.datacenter = make_str(c->grown_dc.data);
-    ob_buf_reset(&c->scratch);
-    pb_encode_peer_update(&m, &c->scratch);
+    m->location->datacenter = c->grown_dc.data;
+    pbc_pack_to_buf(m, &c->scratch);
     sink_buf(&c->scratch);
-    ob_peer_update_free(&m);
+    if (arena.overflow_len > 0) {
+        ob_arena_free(&arena);
+    }
 }
 
 static void op_grow_json(void *v) {
@@ -2132,6 +1606,9 @@ int main(void) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.sample = &sample;
     ctx.shifted = &shifted;
+    pbc_fixture_init(&ctx.pb_sample, &sample);
+    pbc_fixture_init(&ctx.pb_shifted, &shifted);
+    pbc_fixture_init(&ctx.pb_r32, &r32);
     ob_buf_init(&ctx.omni_bytes);
     ob_buf_init(&ctx.pb_bytes);
     ob_buf_init(&ctx.json_bytes);
@@ -2149,11 +1626,11 @@ int main(void) {
     (void)ob_buf_append_string_payload(&ctx.grown_dc_field, ctx.grown_dc.data, ctx.grown_dc.len);
 
     (void)ob_peer_update_encode(&sample, false, &ctx.omni_bytes);
-    pb_encode_peer_update(&sample, &ctx.pb_bytes);
+    pbc_pack_to_buf(&ctx.pb_sample.msg, &ctx.pb_bytes);
     js_encode_peer_update(&sample, &ctx.json_bytes);
 
     (void)ob_peer_update_encode(&r32, false, &ctx.r32_omni);
-    pb_encode_peer_update(&r32, &ctx.r32_pb);
+    pbc_pack_to_buf(&ctx.pb_r32.msg, &ctx.r32_pb);
     js_encode_peer_update(&r32, &ctx.r32_json);
 
     /* Verify exact cross-format round-trip checksum equivalence */
@@ -2165,12 +1642,15 @@ int main(void) {
         return 1;
     }
     ob_peer_update_free(&check);
-    if (!pb_decode_peer_update(ctx.pb_bytes.data, ctx.pb_bytes.len, &check) ||
-        peer_checksum(&check) != want_csum) {
-        fprintf(stderr, "bench_gm: Protobuf round-trip checksum mismatch\n");
-        return 1;
+    {
+        Omnibuf__Bench__PeerUpdate *pb_check =
+            omnibuf__bench__peer_update__unpack(NULL, ctx.pb_bytes.len, ctx.pb_bytes.data);
+        if (pb_check == NULL || pbc_peer_checksum(pb_check) != want_csum) {
+            fprintf(stderr, "bench_gm: protobuf-c round-trip checksum mismatch\n");
+            return 1;
+        }
+        omnibuf__bench__peer_update__free_unpacked(pb_check, NULL);
     }
-    ob_peer_update_free(&check);
     if (!js_decode_peer_update(ctx.json_bytes.data, ctx.json_bytes.len, &check) ||
         peer_checksum(&check) != want_csum) {
         fprintf(stderr, "bench_gm: JSON round-trip checksum mismatch\n");
@@ -2178,9 +1658,9 @@ int main(void) {
     }
     ob_peer_update_free(&check);
 
-    /* Verify exact cross-format zero-copy view checksum equivalence across all 3 codecs */
+    /* Verify exact cross-format arena/view checksum equivalence across all 3 codecs */
     {
-        uint8_t vbuf[1024];
+        uint8_t vbuf[2048];
         ob_arena_t va;
         ob_peer_update_view_t v;
         ob_arena_init(&va, vbuf, sizeof(vbuf));
@@ -2190,9 +1670,11 @@ int main(void) {
             return 1;
         }
         ob_arena_reset(&va);
-        if (!pb_decode_peer_update_view(ctx.pb_bytes.data, ctx.pb_bytes.len, &va, &v) ||
-            peer_view_checksum(&v) != want_csum) {
-            fprintf(stderr, "bench_gm: Protobuf view checksum mismatch\n");
+        ProtobufCAllocator va_alloc = {pbc_arena_alloc, pbc_arena_free, &va};
+        Omnibuf__Bench__PeerUpdate *pb_v =
+            omnibuf__bench__peer_update__unpack(&va_alloc, ctx.pb_bytes.len, ctx.pb_bytes.data);
+        if (pb_v == NULL || pbc_peer_checksum(pb_v) != want_csum) {
+            fprintf(stderr, "bench_gm: protobuf-c arena checksum mismatch\n");
             return 1;
         }
         ob_arena_reset(&va);
@@ -2204,13 +1686,13 @@ int main(void) {
         ob_arena_free(&va);
     }
 
-    /* Measure shifted and grown wire sizes + verify grown checksum */
+    /* Measure shifted and grown wire sizes */
     ob_buf_t s_omni, s_pb, s_js;
     ob_buf_init(&s_omni);
     ob_buf_init(&s_pb);
     ob_buf_init(&s_js);
     (void)ob_peer_update_encode(&shifted, false, &s_omni);
-    pb_encode_peer_update(&shifted, &s_pb);
+    pbc_pack_to_buf(&ctx.pb_shifted.msg, &s_pb);
     js_encode_peer_update(&shifted, &s_js);
 
     op_grow_omni(&ctx);
@@ -2227,6 +1709,7 @@ int main(void) {
 
     printf("OmniBuf-GameMaker Benchmark Suite (%s / %s-%s / %s)\n", runtime, detect_platform(),
            detect_arch(), cpu);
+    printf("Protobuf library: protobuf-c %s\n", protobuf_c_version());
     printf("Workload: PeerUpdate (OmniBuf = %zuB, Protobuf = %zuB, JSON = %zuB)\n",
            ctx.omni_bytes.len, ctx.pb_bytes.len, ctx.json_bytes.len);
 
@@ -2237,21 +1720,21 @@ int main(void) {
     cats[0].results[0] =
         run_bench("OmniBuf (GameMaker C99)", op_encode_omni, &ctx, true, true, ctx.omni_bytes.len);
     cats[0].results[1] =
-        run_bench("Protobuf (LEB128 Wire)", op_encode_pb, &ctx, false, false, ctx.pb_bytes.len);
+        run_bench("Protobuf (protobuf-c)", op_encode_pb, &ctx, false, false, ctx.pb_bytes.len);
     cats[0].results[2] = run_bench("JSON", op_encode_json, &ctx, false, false, ctx.json_bytes.len);
 
     cats[1].id = "decode";
     cats[1].title = "Full Message Decode Speed";
     cats[1].count = 3u;
     cats[1].results[0] = run_bench("OmniBuf (GameMaker C99)", op_decode_omni, &ctx, true, true, 0);
-    cats[1].results[1] = run_bench("Protobuf (LEB128 Wire)", op_decode_pb, &ctx, false, false, 0);
+    cats[1].results[1] = run_bench("Protobuf (protobuf-c)", op_decode_pb, &ctx, false, false, 0);
     cats[1].results[2] = run_bench("JSON", op_decode_json, &ctx, false, false, 0);
 
     cats[2].id = "lookup_city";
     cats[2].title = "Read a Single Nested Field";
     cats[2].count = 3u;
     cats[2].results[0] = run_bench("OmniBuf (GameMaker C99)", op_lookup_omni, &ctx, true, true, 0);
-    cats[2].results[1] = run_bench("Protobuf (LEB128 Wire)", op_lookup_pb, &ctx, false, false, 0);
+    cats[2].results[1] = run_bench("Protobuf (protobuf-c)", op_lookup_pb, &ctx, false, false, 0);
     cats[2].results[2] = run_bench("JSON", op_lookup_json, &ctx, false, false, 0);
 
     cats[3].id = "mutate_sequence";
@@ -2260,7 +1743,7 @@ int main(void) {
     cats[3].results[0] =
         run_bench("OmniBuf (GameMaker C99)", op_mutate_seq_omni, &ctx, true, true, 0);
     cats[3].results[1] =
-        run_bench("Protobuf (LEB128 Wire)", op_mutate_seq_pb, &ctx, false, false, 0);
+        run_bench("Protobuf (protobuf-c)", op_mutate_seq_pb, &ctx, false, false, 0);
     cats[3].results[2] = run_bench("JSON", op_mutate_seq_json, &ctx, false, false, 0);
 
     cats[4].id = "encode_nested_shift";
@@ -2269,7 +1752,7 @@ int main(void) {
     cats[4].results[0] =
         run_bench("OmniBuf (GameMaker C99)", op_shift_omni, &ctx, true, true, s_omni.len);
     cats[4].results[1] =
-        run_bench("Protobuf (LEB128 Wire)", op_shift_pb, &ctx, false, false, s_pb.len);
+        run_bench("Protobuf (protobuf-c)", op_shift_pb, &ctx, false, false, s_pb.len);
     cats[4].results[2] = run_bench("JSON", op_shift_json, &ctx, false, false, s_js.len);
 
     cats[5].id = "mutate_embedded_grow";
@@ -2278,7 +1761,7 @@ int main(void) {
     cats[5].results[0] =
         run_bench("OmniBuf (GameMaker C99)", op_grow_omni, &ctx, true, true, g_omni_len);
     cats[5].results[1] =
-        run_bench("Protobuf (LEB128 Wire)", op_grow_pb, &ctx, false, false, g_pb_len);
+        run_bench("Protobuf (protobuf-c)", op_grow_pb, &ctx, false, false, g_pb_len);
     cats[5].results[2] = run_bench("JSON", op_grow_json, &ctx, false, false, g_js_len);
 
     for (size_t i = 0; i < 6u; i++) {
@@ -2354,6 +1837,9 @@ int main(void) {
     ob_buf_free(&ctx.grown_dc_field);
     ob_buf_free(&ctx.scratch);
     free(ctx.grown_dc.data);
+    pbc_fixture_free(&ctx.pb_sample);
+    pbc_fixture_free(&ctx.pb_shifted);
+    pbc_fixture_free(&ctx.pb_r32);
     ob_peer_update_free(&sample);
     ob_peer_update_free(&shifted);
     ob_peer_update_free(&r32);
