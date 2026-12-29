@@ -1,4 +1,4 @@
-/// @description Strict OmniBuf v1 DRAFT-1 decoder and validator (MaxNestingDepth=32, canonical bools, WireExtended, trailing bytes).
+/// @description Strict OmniBuf v1 decoder and validator (MaxNestingDepth=32, canonical bools, WireExtended, trailing bytes).
 
 /// @function omnibuf_parse_array_header(_buf, _pos, _end)
 /// @param {Id.Buffer} _buf

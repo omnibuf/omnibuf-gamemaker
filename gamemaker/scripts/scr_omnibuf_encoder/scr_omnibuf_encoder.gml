@@ -1,4 +1,4 @@
-/// @description Single-pass OmniBuf v1 DRAFT-1 encoder with length backpatching and Field #0 support.
+/// @description Single-pass OmniBuf v1 encoder with length backpatching and Field #0 support.
 
 /// @function OmniBufEncoder(_initial_capacity)
 /// @param {Real} [_initial_capacity=256]

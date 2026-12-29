@@ -23,10 +23,10 @@ extern "C" {
 #endif
 
 /* =========================================================================
- * OmniBuf v1 DRAFT-1 Wire Constants (must match scr_omnibuf_wire.gml)
+ * OmniBuf v1 Wire Constants (must match scr_omnibuf_wire.gml)
  * ========================================================================= */
 
-#define OB_SPEC_VERSION "v1 DRAFT-1"
+#define OB_SPEC_VERSION "v1"
 #define OB_GM_VERSION "0.1.0"
 
 #define OB_MAX_NESTING_DEPTH 32u

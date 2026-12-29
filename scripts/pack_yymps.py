@@ -37,7 +37,7 @@ def build_metadata(version: str) -> dict[str, str]:
         "version": normalize_version(version),
         "package_type": "asset",
         "ide_version": "2024.11.0.179",
-        "spec_version": "v1 DRAFT-1",
+        "spec_version": "v1",
         "license": "Apache-2.0",
     }
 

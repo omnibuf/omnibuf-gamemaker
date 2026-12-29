@@ -12,7 +12,7 @@
   "author": "Kevin McDonald",
   "classname": "",
   "copyToTargets": 194,
-  "description": "C99 OmniBuf v1 DRAFT-1 native extension exposing zero-copy buffer validation, blind JSON decoding, and Opaque field splicing.",
+  "description": "C99 OmniBuf v1 native extension exposing zero-copy buffer validation, blind JSON decoding, and Opaque field splicing.",
   "exportToGame": true,
   "extensionVersion": "0.1.0",
   "files": [

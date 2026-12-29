@@ -1,6 +1,6 @@
-/// @description OmniBuf v1 DRAFT-1 wire constants, TZCNT prefix-varints, ZigZag, strict UTF-8, and result helpers.
+/// @description OmniBuf v1 wire constants, TZCNT prefix-varints, ZigZag, strict UTF-8, and result helpers.
 
-#macro OMNIBUF_SPEC_VERSION "v1 DRAFT-1"
+#macro OMNIBUF_SPEC_VERSION "v1"
 #macro OMNIBUF_MAX_NESTING_DEPTH 32
 #macro OMNIBUF_MAX_FIELD_NUM 536870911
 #macro OMNIBUF_FIELD0_TAG_BYTE 0x19

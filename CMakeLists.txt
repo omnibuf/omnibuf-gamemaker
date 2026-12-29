@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 project(
   omnibuf_gamemaker
   VERSION 0.1.0
-  DESCRIPTION "OmniBuf v1 DRAFT-1 runtime and C99 native extension for GameMaker"
+  DESCRIPTION "OmniBuf v1 runtime and C99 native extension for GameMaker"
   LANGUAGES C
 )
 
