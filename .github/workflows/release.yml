@@ -164,6 +164,7 @@ jobs:
             --native-dir staged-native \
             --output "dist/omnibuf-gamemaker-${TAG}.yymps" \
             --verify
+          cp "dist/omnibuf-gamemaker-${TAG}.yymps" "dist/omnibuf-gamemaker.yymps"
 
       - name: Generate SHA-256 checksums and publish GitHub Release
         env:
@@ -171,7 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          (cd dist && sha256sum omnibuf-gamemaker-* > checksums.txt)
+          (cd dist && sha256sum omnibuf-gamemaker* > checksums.txt)
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber -R "${{ github.repository }}"
           else
