@@ -2440,53 +2440,104 @@ static bool parse_field_num_key(const char *key, size_t len, uint32_t *out) {
 static ob_status_t encode_bobj_wire(const ob_bobj_t *obj, bool self_describing, ob_buf_t *out,
                                     uint32_t depth);
 
-static uint8_t bval_elem_wt(const ob_bval_t *v) {
+static bool bval_elem_wt_checked(const ob_bval_t *v, uint8_t *out_wt) {
     switch (v->kind) {
     case OB_BK_BOOL:
-        return OB_WIRE_BOOL_FALSE;
+        *out_wt = OB_WIRE_BOOL_FALSE;
+        return true;
     case OB_BK_UINT:
-        return OB_WIRE_UINT;
+        *out_wt = OB_WIRE_UINT;
+        return true;
     case OB_BK_INT:
-        return OB_WIRE_SINT;
+        *out_wt = OB_WIRE_SINT;
+        return true;
     case OB_BK_FLOAT32:
-        return OB_WIRE_FLOAT32;
+        *out_wt = OB_WIRE_FLOAT32;
+        return true;
     case OB_BK_FLOAT64:
-        return OB_WIRE_FLOAT64;
+        *out_wt = OB_WIRE_FLOAT64;
+        return true;
     case OB_BK_STRING:
-        return OB_WIRE_STRING;
+        *out_wt = OB_WIRE_STRING;
+        return true;
     case OB_BK_BYTES:
-        return OB_WIRE_BYTES;
+        *out_wt = OB_WIRE_BYTES;
+        return true;
     case OB_BK_ARRAY:
-        return OB_WIRE_ARRAY;
+        *out_wt = OB_WIRE_ARRAY;
+        return true;
     case OB_BK_OBJECT:
-        return OB_WIRE_SUBMSG;
+        *out_wt = OB_WIRE_SUBMSG;
+        return true;
+    case OB_BK_NULL:
     default:
-        return OB_WIRE_STRING;
+        return false;
     }
+}
+
+static bool is_promotable_num_wt(uint8_t wt) {
+    return wt == OB_WIRE_UINT || wt == OB_WIRE_SINT || wt == OB_WIRE_FLOAT64;
 }
 
 static ob_status_t encode_bval_container_elem(const ob_bval_t *v, uint8_t elem_wt,
                                               bool self_describing, ob_buf_t *out, uint32_t depth) {
     switch (elem_wt) {
     case OB_WIRE_BOOL_FALSE:
+        if (v->kind != OB_BK_BOOL) {
+            return OB_ERR_INVALID_ARG;
+        }
         return ob_buf_push(out, v->v.b ? 1u : 0u) ? OB_OK : OB_ERR_OUT_OF_MEMORY;
     case OB_WIRE_UINT:
+        if (v->kind != OB_BK_UINT) {
+            return OB_ERR_INVALID_ARG;
+        }
         return ob_buf_append_varint(out, v->v.u) ? OB_OK : OB_ERR_OUT_OF_MEMORY;
     case OB_WIRE_SINT:
-        return ob_buf_append_varint(
-                   out, ob_zigzag_encode(v->kind == OB_BK_INT ? v->v.i : (int64_t)v->v.u))
-                   ? OB_OK
-                   : OB_ERR_OUT_OF_MEMORY;
+        if (v->kind == OB_BK_INT) {
+            return ob_buf_append_varint(out, ob_zigzag_encode(v->v.i)) ? OB_OK
+                                                                       : OB_ERR_OUT_OF_MEMORY;
+        }
+        if (v->kind == OB_BK_UINT && v->v.u <= (uint64_t)INT64_MAX) {
+            return ob_buf_append_varint(out, ob_zigzag_encode((int64_t)v->v.u))
+                       ? OB_OK
+                       : OB_ERR_OUT_OF_MEMORY;
+        }
+        return OB_ERR_INVALID_ARG;
+    case OB_WIRE_FLOAT32:
+        if (v->kind != OB_BK_FLOAT32) {
+            return OB_ERR_INVALID_ARG;
+        }
+        return ob_buf_append_f32_le(out, v->v.f32) ? OB_OK : OB_ERR_OUT_OF_MEMORY;
     case OB_WIRE_FLOAT64: {
-        double d = (v->kind == OB_BK_FLOAT64) ? v->v.f64
-                   : (v->kind == OB_BK_INT)   ? (double)v->v.i
-                                              : (double)v->v.u;
+        double d = 0.0;
+        if (v->kind == OB_BK_FLOAT64) {
+            d = v->v.f64;
+        } else if (v->kind == OB_BK_INT) {
+            d = (double)v->v.i;
+        } else if (v->kind == OB_BK_UINT) {
+            d = (double)v->v.u;
+        } else {
+            return OB_ERR_INVALID_ARG;
+        }
         return ob_buf_append_f64_le(out, d) ? OB_OK : OB_ERR_OUT_OF_MEMORY;
     }
     case OB_WIRE_STRING:
+        if (v->kind != OB_BK_STRING) {
+            return OB_ERR_INVALID_ARG;
+        }
         return ob_buf_append_string_payload(out, v->v.str.ptr, v->v.str.len) ? OB_OK
                                                                              : OB_ERR_OUT_OF_MEMORY;
+    case OB_WIRE_BYTES:
+        if (v->kind != OB_BK_BYTES) {
+            return OB_ERR_INVALID_ARG;
+        }
+        return ob_buf_append_bytes_payload(out, v->v.bytes.ptr, v->v.bytes.len)
+                   ? OB_OK
+                   : OB_ERR_OUT_OF_MEMORY;
     case OB_WIRE_SUBMSG: {
+        if (v->kind != OB_BK_OBJECT) {
+            return OB_ERR_INVALID_ARG;
+        }
         size_t lp = ob_buf_begin_container(out);
         ob_status_t err = encode_bobj_wire(&v->v.obj, self_describing, out, depth + 1u);
         if (err != OB_OK) {
@@ -2495,23 +2546,46 @@ static ob_status_t encode_bval_container_elem(const ob_bval_t *v, uint8_t elem_w
         return ob_buf_end_container(out, lp) ? OB_OK : OB_ERR_OUT_OF_MEMORY;
     }
     case OB_WIRE_ARRAY: {
-        size_t lp = ob_buf_begin_container(out);
+        if (v->kind != OB_BK_ARRAY) {
+            return OB_ERR_INVALID_ARG;
+        }
+        if (depth + 1u > OB_MAX_NESTING_DEPTH) {
+            return OB_ERR_DEPTH_EXCEEDED;
+        }
         uint8_t inner_wt = OB_WIRE_UINT;
+        bool has_large_u64 = false;
         if (v->v.arr.len > 0) {
-            inner_wt = bval_elem_wt(&v->v.arr.items[0]);
+            if (!bval_elem_wt_checked(&v->v.arr.items[0], &inner_wt)) {
+                return OB_ERR_INVALID_ARG;
+            }
+            if (v->v.arr.items[0].kind == OB_BK_UINT &&
+                v->v.arr.items[0].v.u > (uint64_t)INT64_MAX) {
+                has_large_u64 = true;
+            }
             for (size_t i = 1; i < v->v.arr.len; i++) {
-                uint8_t kwt = bval_elem_wt(&v->v.arr.items[i]);
+                const ob_bval_t *elem = &v->v.arr.items[i];
+                uint8_t kwt = 0;
+                if (!bval_elem_wt_checked(elem, &kwt)) {
+                    return OB_ERR_INVALID_ARG;
+                }
+                if (elem->kind == OB_BK_UINT && elem->v.u > (uint64_t)INT64_MAX) {
+                    has_large_u64 = true;
+                }
                 if (kwt != inner_wt) {
-                    if ((inner_wt == OB_WIRE_UINT || inner_wt == OB_WIRE_SINT ||
-                         inner_wt == OB_WIRE_FLOAT64) &&
-                        (kwt == OB_WIRE_UINT || kwt == OB_WIRE_SINT || kwt == OB_WIRE_FLOAT64)) {
+                    if (is_promotable_num_wt(inner_wt) && is_promotable_num_wt(kwt)) {
                         inner_wt = (inner_wt == OB_WIRE_FLOAT64 || kwt == OB_WIRE_FLOAT64)
                                        ? OB_WIRE_FLOAT64
                                        : OB_WIRE_SINT;
+                    } else {
+                        return OB_ERR_INVALID_ARG;
                     }
                 }
             }
+            if (inner_wt == OB_WIRE_SINT && has_large_u64) {
+                inner_wt = OB_WIRE_FLOAT64;
+            }
         }
+        size_t lp = ob_buf_begin_container(out);
         if (!ob_buf_push(out, inner_wt) || !ob_buf_append_varint(out, (uint64_t)v->v.arr.len)) {
             return OB_ERR_OUT_OF_MEMORY;
         }

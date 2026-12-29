@@ -33,6 +33,7 @@ extern "C" {
 #define OB_MAX_FIELD_NUM 536870911u
 #define OB_MAX_MESSAGE_BYTES (64u * 1024u * 1024u)
 #define OB_MAX_TOTAL_ELEMENTS (16u * 1024u * 1024u)
+#define OB_ARENA_MAX_OVERFLOW_BYTES OB_MAX_MESSAGE_BYTES
 
 #define OB_WIRE_UINT 0u
 #define OB_WIRE_SINT 1u
@@ -362,6 +363,7 @@ typedef struct ob_arena {
     void **overflow;
     size_t overflow_len;
     size_t overflow_cap;
+    size_t overflow_bytes;
 } ob_arena_t;
 
 void ob_arena_init(ob_arena_t *a, uint8_t *backing, size_t backing_cap);

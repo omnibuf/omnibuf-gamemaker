@@ -83,6 +83,7 @@ void ob_arena_init(ob_arena_t *a, uint8_t *backing, size_t backing_cap) {
     a->overflow = NULL;
     a->overflow_len = 0;
     a->overflow_cap = 0;
+    a->overflow_bytes = 0;
 }
 
 void ob_arena_reset(ob_arena_t *a) {
@@ -91,6 +92,7 @@ void ob_arena_reset(ob_arena_t *a) {
         free(a->overflow[i]);
     }
     a->overflow_len = 0;
+    a->overflow_bytes = 0;
 }
 
 void ob_arena_free(ob_arena_t *a) {
@@ -111,6 +113,10 @@ void *ob_arena_alloc(ob_arena_t *a, size_t size, size_t align) {
         a->pos = aligned + size;
         return ptr;
     }
+    if (size > OB_ARENA_MAX_OVERFLOW_BYTES ||
+        a->overflow_bytes > OB_ARENA_MAX_OVERFLOW_BYTES - size) {
+        return NULL;
+    }
     void *mem = malloc(size);
     if (mem == NULL) {
         return NULL;
@@ -126,6 +132,7 @@ void *ob_arena_alloc(ob_arena_t *a, size_t size, size_t align) {
         a->overflow_cap = ncap;
     }
     a->overflow[a->overflow_len++] = mem;
+    a->overflow_bytes += size;
     return mem;
 }
 

@@ -136,8 +136,75 @@ static ob_status_t encode_map_str_u64(ob_buf_t *out, uint32_t fnum, const ob_map
     return encode_map_str_u64_opt(out, fnum, m, false);
 }
 
+static bool ob_grow_heap_array(void **ptr, size_t *cap, size_t cur_len, size_t add_len,
+                               size_t elem_size) {
+    if (add_len == 0) {
+        return true;
+    }
+    if (add_len > SIZE_MAX - cur_len) {
+        return false;
+    }
+    size_t needed = cur_len + add_len;
+    if (needed <= *cap) {
+        return true;
+    }
+    size_t new_cap = (*cap == 0) ? needed : *cap;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap > SIZE_MAX / elem_size) {
+        return false;
+    }
+    void *next = realloc(*ptr, new_cap * elem_size);
+    if (next == NULL) {
+        return false;
+    }
+    *ptr = next;
+    *cap = new_cap;
+    return true;
+}
+
+static bool ob_grow_arena_array(ob_arena_t *arena, void **ptr, size_t *cap, size_t cur_len,
+                                size_t add_len, size_t elem_size, size_t align) {
+    if (add_len == 0) {
+        return true;
+    }
+    if (add_len > SIZE_MAX - cur_len) {
+        return false;
+    }
+    size_t needed = cur_len + add_len;
+    if (needed <= *cap) {
+        return true;
+    }
+    size_t new_cap = (*cap == 0) ? needed : *cap;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap > SIZE_MAX / elem_size) {
+        return false;
+    }
+    void *next = ob_arena_alloc(arena, new_cap * elem_size, align);
+    if (next == NULL) {
+        return false;
+    }
+    if (cur_len > 0) {
+        memcpy(next, *ptr, cur_len * elem_size);
+    }
+    *ptr = next;
+    *cap = new_cap;
+    return true;
+}
+
 static ob_status_t decode_str_arr_body(const uint8_t *body, size_t body_len, ob_str_t **arr,
-                                       size_t *arr_len, ob_decode_state_t *st) {
+                                       size_t *arr_len, size_t *arr_cap, ob_decode_state_t *st) {
     ob_array_hdr_t ah;
     if (!ob_parse_array_header(body, body_len, &ah) || ah.elem_wt != OB_WIRE_STRING) {
         return OB_ERR_INVALID_CONTAINER;
@@ -148,12 +215,11 @@ static ob_status_t decode_str_arr_body(const uint8_t *body, size_t body_len, ob_
     if (ah.count == 0) {
         return OB_OK;
     }
-    size_t old_len = *arr_len;
-    ob_str_t *next = (ob_str_t *)realloc(*arr, (old_len + ah.count) * sizeof(ob_str_t));
-    if (next == NULL) {
+    void *raw_arr = (void *)(*arr);
+    if (!ob_grow_heap_array(&raw_arr, arr_cap, *arr_len, ah.count, sizeof(ob_str_t))) {
         return OB_ERR_OUT_OF_MEMORY;
     }
-    *arr = next;
+    *arr = (ob_str_t *)raw_arr;
     size_t p = ah.body_pos;
     for (size_t i = 0; i < ah.count; i++) {
         const uint8_t *sp = NULL;
@@ -173,7 +239,7 @@ static ob_status_t decode_str_arr_body(const uint8_t *body, size_t body_len, ob_
 }
 
 static ob_status_t decode_u32_arr_body(const uint8_t *body, size_t body_len, uint32_t **arr,
-                                       size_t *arr_len, ob_decode_state_t *st) {
+                                       size_t *arr_len, size_t *arr_cap, ob_decode_state_t *st) {
     ob_array_hdr_t ah;
     if (!ob_parse_array_header(body, body_len, &ah) || ah.elem_wt != OB_WIRE_UINT) {
         return OB_ERR_INVALID_CONTAINER;
@@ -185,12 +251,12 @@ static ob_status_t decode_u32_arr_body(const uint8_t *body, size_t body_len, uin
         return OB_OK;
     }
     size_t old_len = *arr_len;
-    uint32_t *next = (uint32_t *)realloc(*arr, (old_len + ah.count) * sizeof(uint32_t));
-    if (next == NULL) {
+    void *raw_arr = (void *)(*arr);
+    if (!ob_grow_heap_array(&raw_arr, arr_cap, old_len, ah.count, sizeof(uint32_t))) {
         return OB_ERR_OUT_OF_MEMORY;
     }
-    *arr = next;
-    uint32_t *dst = next + old_len;
+    *arr = (uint32_t *)raw_arr;
+    uint32_t *dst = (*arr) + old_len;
     size_t p = ah.body_pos;
     size_t i = 0;
     while (i < ah.count) {
@@ -885,6 +951,11 @@ static bool peer_update_decode_canonical_fast(const uint8_t *data, size_t len,
     if (OB_UNLIKELY(p != end)) {
         return false;
     }
+    if (OB_UNLIKELY(tags_count > OB_MAX_TOTAL_ELEMENTS ||
+                    pref_count > OB_MAX_TOTAL_ELEMENTS - tags_count ||
+                    nb_count > OB_MAX_TOTAL_ELEMENTS - tags_count - pref_count)) {
+        return false;
+    }
     if (rtr_p != NULL && OB_UNLIKELY(!ob_is_ascii_simd(rtr_p, rtr_n))) {
         return false;
     }
@@ -998,13 +1069,21 @@ fail:
 }
 
 ob_status_t ob_peer_update_decode(const uint8_t *data, size_t len, ob_peer_update_t *out) {
+    if (OB_UNLIKELY(out == NULL || (data == NULL && len > 0))) {
+        return OB_ERR_INVALID_ARG;
+    }
     memset(out, 0, sizeof(*out));
-    if (OB_LIKELY(len <= OB_MAX_MESSAGE_BYTES &&
-                  peer_update_decode_canonical_fast(data, len, out))) {
+    if (OB_UNLIKELY(len > OB_MAX_MESSAGE_BYTES)) {
+        return OB_ERR_LIMIT_EXCEEDED;
+    }
+    if (OB_LIKELY(peer_update_decode_canonical_fast(data, len, out))) {
         return OB_OK;
     }
     ob_decode_state_t st;
     ob_decode_state_init(&st);
+    size_t tags_cap = 0;
+    size_t prefixes_cap = 0;
+    size_t neighbors_cap = 0;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -1116,7 +1195,8 @@ ob_status_t ob_peer_update_decode(const uint8_t *data, size_t len, ob_peer_updat
                 size_t blen = 0;
                 err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
                 if (err == OB_OK) {
-                    err = decode_str_arr_body(body, blen, &out->tags, &out->tags_len, &st);
+                    err =
+                        decode_str_arr_body(body, blen, &out->tags, &out->tags_len, &tags_cap, &st);
                 }
             }
             break;
@@ -1128,7 +1208,8 @@ ob_status_t ob_peer_update_decode(const uint8_t *data, size_t len, ob_peer_updat
                 size_t blen = 0;
                 err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
                 if (err == OB_OK) {
-                    err = decode_u32_arr_body(body, blen, &out->prefixes, &out->prefixes_len, &st);
+                    err = decode_u32_arr_body(body, blen, &out->prefixes, &out->prefixes_len,
+                                              &prefixes_cap, &st);
                 }
             }
             break;
@@ -1159,13 +1240,12 @@ ob_status_t ob_peer_update_decode(const uint8_t *data, size_t len, ob_peer_updat
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_neighbor_t *next = (ob_neighbor_t *)realloc(
-                            out->neighbors,
-                            (out->neighbors_len + ah.count) * sizeof(ob_neighbor_t));
-                        if (next == NULL) {
+                        void *raw_nb = (void *)out->neighbors;
+                        if (!ob_grow_heap_array(&raw_nb, &neighbors_cap, out->neighbors_len,
+                                                ah.count, sizeof(ob_neighbor_t))) {
                             err = OB_ERR_OUT_OF_MEMORY;
                         } else {
-                            out->neighbors = next;
+                            out->neighbors = (ob_neighbor_t *)raw_nb;
                             size_t p = ah.body_pos;
                             for (size_t i = 0; i < ah.count; i++) {
                                 const uint8_t *sub = NULL;
@@ -1710,6 +1790,7 @@ static bool peer_update_decode_view_canonical(const uint8_t *data, size_t len, o
         out->cpu_load = 0.0;
     }
     /* Field 7: tags (0xFB = WireArray(WireString)) */
+    size_t total_elems = 0;
     if (p < end && *p == 0xFBu) {
         p++;
         uint64_t alen = 0;
@@ -1729,6 +1810,11 @@ static bool peer_update_decode_view_canonical(const uint8_t *data, size_t len, o
         if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - tp) || (cnt == 0 && tp != aend))) {
             return false;
         }
+        if (OB_UNLIKELY(cnt > OB_MAX_TOTAL_ELEMENTS ||
+                        total_elems > OB_MAX_TOTAL_ELEMENTS - (size_t)cnt)) {
+            return false;
+        }
+        total_elems += (size_t)cnt;
         if (cnt > 0) {
             if (OB_UNLIKELY(!ob_is_ascii_simd(tp, (size_t)(aend - tp)))) {
                 return false;
@@ -1783,6 +1869,11 @@ static bool peer_update_decode_view_canonical(const uint8_t *data, size_t len, o
         if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - pp) || (cnt == 0 && pp != aend))) {
             return false;
         }
+        if (OB_UNLIKELY(cnt > OB_MAX_TOTAL_ELEMENTS ||
+                        total_elems > OB_MAX_TOTAL_ELEMENTS - (size_t)cnt)) {
+            return false;
+        }
+        total_elems += (size_t)cnt;
         if (cnt > 0) {
             uint32_t *arr =
                 (uint32_t *)ob_arena_alloc_fast(arena, (size_t)cnt * sizeof(uint32_t), 4u);
@@ -1857,6 +1948,11 @@ static bool peer_update_decode_view_canonical(const uint8_t *data, size_t len, o
         if (OB_UNLIKELY(cn == 0 || cnt > (uint64_t)(aend - np) || (cnt == 0 && np != aend))) {
             return false;
         }
+        if (OB_UNLIKELY(cnt > OB_MAX_TOTAL_ELEMENTS ||
+                        total_elems > OB_MAX_TOTAL_ELEMENTS - (size_t)cnt)) {
+            return false;
+        }
+        total_elems += (size_t)cnt;
         if (cnt > 0) {
             ob_neighbor_view_t *arr = (ob_neighbor_view_t *)ob_arena_alloc_fast(
                 arena, (size_t)cnt * sizeof(ob_neighbor_view_t), 8u);
@@ -2071,17 +2167,30 @@ ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena
     if (OB_UNLIKELY(arena == NULL || out == NULL || (data == NULL && len > 0))) {
         return OB_ERR_INVALID_ARG;
     }
+    if (OB_UNLIKELY(len > OB_MAX_MESSAGE_BYTES)) {
+        memset(out, 0, sizeof(*out));
+        return OB_ERR_LIMIT_EXCEEDED;
+    }
     size_t saved_pos = arena->pos;
-    if (OB_LIKELY(len <= OB_MAX_MESSAGE_BYTES &&
-                  peer_update_decode_view_canonical(data, len, arena, out))) {
+    size_t saved_ov = arena->overflow_len;
+    size_t saved_ov_bytes = arena->overflow_bytes;
+    if (OB_LIKELY(peer_update_decode_view_canonical(data, len, arena, out))) {
         return OB_OK;
     }
 
     /* Fallback to general tag-switch view decoder (handles out-of-order, Field #0, non-ASCII). */
     arena->pos = saved_pos;
+    for (size_t i = saved_ov; i < arena->overflow_len; i++) {
+        free(arena->overflow[i]);
+    }
+    arena->overflow_len = saved_ov;
+    arena->overflow_bytes = saved_ov_bytes;
     memset(out, 0, sizeof(*out));
     ob_decode_state_t st;
     ob_decode_state_init(&st);
+    size_t tags_cap = 0;
+    size_t prefixes_cap = 0;
+    size_t neighbors_cap = 0;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -2192,15 +2301,12 @@ ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_str_view_t *next = (ob_str_view_t *)ob_arena_alloc(
-                            arena, (out->tags_len + ah.count) * sizeof(ob_str_view_t), 8u);
-                        if (next == NULL) {
+                        void *raw_tags = (void *)out->tags;
+                        if (!ob_grow_arena_array(arena, &raw_tags, &tags_cap, out->tags_len,
+                                                 ah.count, sizeof(ob_str_view_t), 8u)) {
                             return OB_ERR_OUT_OF_MEMORY;
                         }
-                        if (out->tags_len > 0) {
-                            memcpy(next, out->tags, out->tags_len * sizeof(ob_str_view_t));
-                        }
-                        out->tags = next;
+                        out->tags = (ob_str_view_t *)raw_tags;
                         size_t p = ah.body_pos;
                         for (size_t i = 0; i < ah.count; i++) {
                             const uint8_t *sp = NULL;
@@ -2234,15 +2340,12 @@ ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        uint32_t *next = (uint32_t *)ob_arena_alloc(
-                            arena, (out->prefixes_len + ah.count) * sizeof(uint32_t), 4u);
-                        if (next == NULL) {
+                        void *raw_pref = (void *)out->prefixes;
+                        if (!ob_grow_arena_array(arena, &raw_pref, &prefixes_cap, out->prefixes_len,
+                                                 ah.count, sizeof(uint32_t), 4u)) {
                             return OB_ERR_OUT_OF_MEMORY;
                         }
-                        if (out->prefixes_len > 0) {
-                            memcpy(next, out->prefixes, out->prefixes_len * sizeof(uint32_t));
-                        }
-                        out->prefixes = next;
+                        out->prefixes = (uint32_t *)raw_pref;
                         size_t p = ah.body_pos;
                         for (size_t i = 0; i < ah.count; i++) {
                             uint64_t v = 0;
@@ -2287,17 +2390,12 @@ ob_status_t ob_peer_update_decode_view(const uint8_t *data, size_t len, ob_arena
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_neighbor_view_t *next = (ob_neighbor_view_t *)ob_arena_alloc(
-                            arena, (out->neighbors_len + ah.count) * sizeof(ob_neighbor_view_t),
-                            8u);
-                        if (next == NULL) {
+                        void *raw_nb = (void *)out->neighbors;
+                        if (!ob_grow_arena_array(arena, &raw_nb, &neighbors_cap, out->neighbors_len,
+                                                 ah.count, sizeof(ob_neighbor_view_t), 8u)) {
                             return OB_ERR_OUT_OF_MEMORY;
                         }
-                        if (out->neighbors_len > 0) {
-                            memcpy(next, out->neighbors,
-                                   out->neighbors_len * sizeof(ob_neighbor_view_t));
-                        }
-                        out->neighbors = next;
+                        out->neighbors = (ob_neighbor_view_t *)raw_nb;
                         size_t p = ah.body_pos;
                         for (size_t i = 0; i < ah.count; i++) {
                             const uint8_t *sub = NULL;
@@ -2466,9 +2564,18 @@ static ob_status_t all_types_submsg_encode(const ob_all_types_submsg_t *s, ob_bu
 }
 
 ob_status_t ob_test_all_types_decode(const uint8_t *data, size_t len, ob_test_all_types_t *out) {
+    if (OB_UNLIKELY(out == NULL || (data == NULL && len > 0))) {
+        return OB_ERR_INVALID_ARG;
+    }
     memset(out, 0, sizeof(*out));
+    if (OB_UNLIKELY(len > OB_MAX_MESSAGE_BYTES)) {
+        return OB_ERR_LIMIT_EXCEEDED;
+    }
     ob_decode_state_t st;
     ob_decode_state_init(&st);
+    size_t f9_cap = 0;
+    size_t f10_cap = 0;
+    size_t f11_cap = 0;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -2589,7 +2696,7 @@ ob_status_t ob_test_all_types_decode(const uint8_t *data, size_t len, ob_test_al
                 err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
                 if (err == OB_OK) {
                     err = decode_str_arr_body(body, blen, &out->f9_string_arr,
-                                              &out->f9_string_arr_len, &st);
+                                              &out->f9_string_arr_len, &f9_cap, &st);
                 }
             }
             break;
@@ -2602,7 +2709,7 @@ ob_status_t ob_test_all_types_decode(const uint8_t *data, size_t len, ob_test_al
                 err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
                 if (err == OB_OK) {
                     err = decode_u32_arr_body(body, blen, &out->f10_uint32_arr,
-                                              &out->f10_uint32_arr_len, &st);
+                                              &out->f10_uint32_arr_len, &f10_cap, &st);
                 }
             }
             break;
@@ -2620,13 +2727,12 @@ ob_status_t ob_test_all_types_decode(const uint8_t *data, size_t len, ob_test_al
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_all_types_submsg_t *next = (ob_all_types_submsg_t *)realloc(
-                            out->f11_sub_msg_arr,
-                            (out->f11_sub_msg_arr_len + ah.count) * sizeof(ob_all_types_submsg_t));
-                        if (next == NULL) {
+                        void *raw_arr = (void *)out->f11_sub_msg_arr;
+                        if (!ob_grow_heap_array(&raw_arr, &f11_cap, out->f11_sub_msg_arr_len,
+                                                ah.count, sizeof(ob_all_types_submsg_t))) {
                             err = OB_ERR_OUT_OF_MEMORY;
                         } else {
-                            out->f11_sub_msg_arr = next;
+                            out->f11_sub_msg_arr = (ob_all_types_submsg_t *)raw_arr;
                             size_t p = ah.body_pos;
                             for (size_t i = 0; i < ah.count; i++) {
                                 const uint8_t *sub = NULL;
@@ -2896,6 +3002,8 @@ static ob_status_t tree_node_decode_inner(const uint8_t *data, size_t len, uint3
     if (depth > st->max_depth) {
         return OB_ERR_DEPTH_EXCEEDED;
     }
+    size_t children_cap = out->children_len;
+    size_t branches_cap = out->branches_len;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -2992,13 +3100,12 @@ static ob_status_t tree_node_decode_inner(const uint8_t *data, size_t len, uint3
                     } else {
                         out->has_children = true;
                         if (ah.count > 0) {
-                            ob_tree_node_t *next = (ob_tree_node_t *)realloc(
-                                out->children,
-                                (out->children_len + ah.count) * sizeof(ob_tree_node_t));
-                            if (next == NULL) {
+                            void *raw_ch = (void *)out->children;
+                            if (!ob_grow_heap_array(&raw_ch, &children_cap, out->children_len,
+                                                    ah.count, sizeof(ob_tree_node_t))) {
                                 return OB_ERR_OUT_OF_MEMORY;
                             }
-                            out->children = next;
+                            out->children = (ob_tree_node_t *)raw_ch;
                             size_t p = ah.body_pos;
                             for (size_t i = 0; i < ah.count; i++) {
                                 const uint8_t *sub = NULL;
@@ -3040,13 +3147,12 @@ static ob_status_t tree_node_decode_inner(const uint8_t *data, size_t len, uint3
                     } else {
                         out->has_branches = true;
                         if (ah.count > 0) {
-                            ob_tree_node_t **next = (ob_tree_node_t **)realloc(
-                                out->branches,
-                                (out->branches_len + ah.count) * sizeof(ob_tree_node_t *));
-                            if (next == NULL) {
+                            void *raw_br = (void *)out->branches;
+                            if (!ob_grow_heap_array(&raw_br, &branches_cap, out->branches_len,
+                                                    ah.count, sizeof(ob_tree_node_t *))) {
                                 return OB_ERR_OUT_OF_MEMORY;
                             }
-                            out->branches = next;
+                            out->branches = (ob_tree_node_t **)raw_br;
                             size_t p = ah.body_pos;
                             for (size_t i = 0; i < ah.count; i++) {
                                 const uint8_t *sub = NULL;
@@ -3101,7 +3207,13 @@ static ob_status_t tree_node_decode_inner(const uint8_t *data, size_t len, uint3
 }
 
 ob_status_t ob_tree_node_decode(const uint8_t *data, size_t len, ob_tree_node_t *out) {
+    if (OB_UNLIKELY(out == NULL || (data == NULL && len > 0))) {
+        return OB_ERR_INVALID_ARG;
+    }
     memset(out, 0, sizeof(*out));
+    if (OB_UNLIKELY(len > OB_MAX_MESSAGE_BYTES)) {
+        return OB_ERR_LIMIT_EXCEEDED;
+    }
     ob_decode_state_t st;
     ob_decode_state_init(&st);
     ob_status_t err = tree_node_decode_inner(data, len, 0, &st, out);
@@ -3247,6 +3359,7 @@ static ob_status_t nested_nic_decode(const uint8_t *data, size_t len, uint32_t d
     if (depth > st->max_depth) {
         return OB_ERR_DEPTH_EXCEEDED;
     }
+    size_t ips_cap = out->ips_len;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -3302,7 +3415,7 @@ static ob_status_t nested_nic_decode(const uint8_t *data, size_t len, uint32_t d
                 size_t blen = 0;
                 err = ob_read_len_slice(data, len, pos, 2u, &body, &blen, &pos);
                 if (err == OB_OK) {
-                    err = decode_u32_arr_body(body, blen, &out->ips, &out->ips_len, st);
+                    err = decode_u32_arr_body(body, blen, &out->ips, &out->ips_len, &ips_cap, st);
                 }
             }
             break;
@@ -3322,6 +3435,7 @@ static ob_status_t nested_server_decode(const uint8_t *data, size_t len, uint32_
     if (depth > st->max_depth) {
         return OB_ERR_DEPTH_EXCEEDED;
     }
+    size_t nics_cap = out->nics_len;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -3383,12 +3497,12 @@ static ob_status_t nested_server_decode(const uint8_t *data, size_t len, uint32_
                     } else if (!ob_charge_elements(st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_nested_nic_t *next = (ob_nested_nic_t *)realloc(
-                            out->nics, (out->nics_len + ah.count) * sizeof(ob_nested_nic_t));
-                        if (next == NULL) {
+                        void *raw_nics = (void *)out->nics;
+                        if (!ob_grow_heap_array(&raw_nics, &nics_cap, out->nics_len, ah.count,
+                                                sizeof(ob_nested_nic_t))) {
                             return OB_ERR_OUT_OF_MEMORY;
                         }
-                        out->nics = next;
+                        out->nics = (ob_nested_nic_t *)raw_nics;
                         size_t p = ah.body_pos;
                         for (size_t i = 0; i < ah.count; i++) {
                             const uint8_t *sub = NULL;
@@ -3427,6 +3541,7 @@ static ob_status_t nested_rack_decode(const uint8_t *data, size_t len, uint32_t 
     if (depth > st->max_depth) {
         return OB_ERR_DEPTH_EXCEEDED;
     }
+    size_t servers_cap = out->servers_len;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -3488,13 +3603,12 @@ static ob_status_t nested_rack_decode(const uint8_t *data, size_t len, uint32_t 
                     } else if (!ob_charge_elements(st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_nested_server_t *next = (ob_nested_server_t *)realloc(
-                            out->servers,
-                            (out->servers_len + ah.count) * sizeof(ob_nested_server_t));
-                        if (next == NULL) {
+                        void *raw_srv = (void *)out->servers;
+                        if (!ob_grow_heap_array(&raw_srv, &servers_cap, out->servers_len, ah.count,
+                                                sizeof(ob_nested_server_t))) {
                             return OB_ERR_OUT_OF_MEMORY;
                         }
-                        out->servers = next;
+                        out->servers = (ob_nested_server_t *)raw_srv;
                         size_t p = ah.body_pos;
                         for (size_t i = 0; i < ah.count; i++) {
                             const uint8_t *sub = NULL;
@@ -3529,9 +3643,16 @@ static ob_status_t nested_rack_decode(const uint8_t *data, size_t len, uint32_t 
 }
 
 ob_status_t ob_nested_cluster_decode(const uint8_t *data, size_t len, ob_nested_cluster_t *out) {
+    if (OB_UNLIKELY(out == NULL || (data == NULL && len > 0))) {
+        return OB_ERR_INVALID_ARG;
+    }
     memset(out, 0, sizeof(*out));
+    if (OB_UNLIKELY(len > OB_MAX_MESSAGE_BYTES)) {
+        return OB_ERR_LIMIT_EXCEEDED;
+    }
     ob_decode_state_t st;
     ob_decode_state_init(&st);
+    size_t racks_cap = 0;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
@@ -3583,12 +3704,12 @@ ob_status_t ob_nested_cluster_decode(const uint8_t *data, size_t len, ob_nested_
                     } else if (!ob_charge_elements(&st, ah.count)) {
                         err = OB_ERR_LIMIT_EXCEEDED;
                     } else if (ah.count > 0) {
-                        ob_nested_rack_t *next = (ob_nested_rack_t *)realloc(
-                            out->racks, (out->racks_len + ah.count) * sizeof(ob_nested_rack_t));
-                        if (next == NULL) {
+                        void *raw_racks = (void *)out->racks;
+                        if (!ob_grow_heap_array(&raw_racks, &racks_cap, out->racks_len, ah.count,
+                                                sizeof(ob_nested_rack_t))) {
                             err = OB_ERR_OUT_OF_MEMORY;
                         } else {
-                            out->racks = next;
+                            out->racks = (ob_nested_rack_t *)raw_racks;
                             size_t p = ah.body_pos;
                             for (size_t i = 0; i < ah.count; i++) {
                                 const uint8_t *sub = NULL;

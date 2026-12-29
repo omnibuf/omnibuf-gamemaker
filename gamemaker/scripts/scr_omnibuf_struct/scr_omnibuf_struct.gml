@@ -41,6 +41,13 @@ function omnibuf_infer_array_elem_wt(_arr) {
 
 /// @function omnibuf_encode_array_body(_enc, _arr, _self_describing, _depth)
 function omnibuf_encode_array_body(_enc, _arr, _self_describing, _depth) {
+    if (_depth > OMNIBUF_MAX_NESTING_DEPTH) {
+        var _empty_lp = _enc.begin_container();
+        buffer_write(_enc.buf, buffer_u8, OMNIBUF_WIRE_UINT);
+        omnibuf_write_varint(_enc.buf, int64(0));
+        _enc.end_container(_empty_lp);
+        return;
+    }
     var _elem_wt = omnibuf_infer_array_elem_wt(_arr);
     var _n = array_length(_arr);
     var _lp = _enc.begin_container();
@@ -126,9 +133,15 @@ function omnibuf_encode_struct_into(_enc, _struct, _self_describing, _depth) {
                 _enc.write_f64(_fnum, _val);
             }
         } else if (is_array(_val)) {
+            if (_depth + 1 > OMNIBUF_MAX_NESTING_DEPTH) {
+                continue;
+            }
             omnibuf_write_tag(_enc.buf, _fnum, OMNIBUF_WIRE_ARRAY);
             omnibuf_encode_array_body(_enc, _val, _self_describing, _depth + 1);
         } else if (is_struct(_val)) {
+            if (_depth + 1 > OMNIBUF_MAX_NESTING_DEPTH) {
+                continue;
+            }
             omnibuf_write_tag(_enc.buf, _fnum, OMNIBUF_WIRE_SUBMSG);
             var _sub_lp = _enc.begin_container();
             omnibuf_encode_struct_into(_enc, _val, _self_describing, _depth + 1);

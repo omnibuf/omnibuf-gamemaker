@@ -31,8 +31,14 @@ function OmniBufOpaque(_buf, _start = 0, _end = -1) constructor {
                     return undefined;
                 }
                 var _tag = _tr.value.value;
+                if (_tag < int64(0)) {
+                    return undefined;
+                }
                 _fnum = real(_tag >> int64(4));
                 _wt = real(_tag & int64(0x0F));
+                if (_fnum < 0 || _fnum > OMNIBUF_MAX_FIELD_NUM) {
+                    return undefined;
+                }
                 _pos = _tr.value.next_pos;
             }
             var _payload_pos = _pos;
@@ -156,12 +162,12 @@ function OmniBufOpaque(_buf, _start = 0, _end = -1) constructor {
             return _default;
         }
         var _lr = omnibuf_read_varint(buf, _f.payload_pos, _f.end_pos);
-        if (!_lr.ok) {
+        if (!_lr.ok || _lr.value.value < int64(0)) {
             return _default;
         }
         var _slen = real(_lr.value.value);
         var _sstart = _lr.value.next_pos;
-        if (_sstart + _slen > _f.end_pos || !omnibuf_is_valid_utf8(buf, _sstart, _slen)) {
+        if (_slen < 0 || _sstart + _slen > _f.end_pos || !omnibuf_is_valid_utf8(buf, _sstart, _slen)) {
             return _default;
         }
         return omnibuf_read_utf8_string(buf, _sstart, _slen);
@@ -175,12 +181,12 @@ function OmniBufOpaque(_buf, _start = 0, _end = -1) constructor {
             return undefined;
         }
         var _lr = omnibuf_read_varint(buf, _f.payload_pos, _f.end_pos);
-        if (!_lr.ok) {
+        if (!_lr.ok || _lr.value.value < int64(0)) {
             return undefined;
         }
         var _mlen = real(_lr.value.value);
         var _mstart = _lr.value.next_pos;
-        if (_mstart + _mlen > _f.end_pos) {
+        if (_mlen < 0 || _mstart + _mlen > _f.end_pos) {
             return undefined;
         }
         return new OmniBufOpaque(buf, _mstart, _mstart + _mlen);
@@ -204,8 +210,14 @@ function OmniBufOpaque(_buf, _start = 0, _end = -1) constructor {
                 break;
             }
             var _tag = _tr.value.value;
+            if (_tag < int64(0)) {
+                break;
+            }
             var _fnum = real(_tag >> int64(4));
             var _wt = real(_tag & int64(0x0F));
+            if (_fnum < 0 || _fnum > OMNIBUF_MAX_FIELD_NUM) {
+                break;
+            }
             var _skip = omnibuf_skip_value_fast(buf, _tr.value.next_pos, end_pos, _wt);
             if (!_skip.ok) {
                 break;

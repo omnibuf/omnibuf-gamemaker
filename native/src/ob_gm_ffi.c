@@ -246,7 +246,8 @@ OMNIBUF_GM_EXPORT double omnibuf_gm_opaque_splice(const char *in_ptr, double in_
 
 OMNIBUF_GM_EXPORT double omnibuf_gm_varint_encode(double value, char *out_ptr, double out_cap) {
     size_t cap = 0;
-    if (!isfinite(value) || value < 0.0 || !gm_size_from_double(out_cap, &cap)) {
+    if (!isfinite(value) || value < 0.0 || value >= 18446744073709551616.0 ||
+        !gm_size_from_double(out_cap, &cap)) {
         gm_set_error(OB_ERR_INVALID_ARG);
         return -1.0;
     }

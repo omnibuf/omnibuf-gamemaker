@@ -18,7 +18,13 @@ function omnibuf_parse_array_header(_buf, _pos, _end) {
     if (!_cnt_res.ok) {
         return _cnt_res;
     }
+    if (_cnt_res.value.value < int64(0)) {
+        return omnibuf_err("omnibuf: negative WireArray count");
+    }
     var _count = real(_cnt_res.value.value);
+    if (_count < 0) {
+        return omnibuf_err("omnibuf: negative WireArray count");
+    }
     var _data_pos = _cnt_res.value.next_pos;
     var _rem = _end - _data_pos;
 
@@ -66,7 +72,13 @@ function omnibuf_parse_map_header(_buf, _pos, _end) {
     if (!_cnt_res.ok) {
         return _cnt_res;
     }
+    if (_cnt_res.value.value < int64(0)) {
+        return omnibuf_err("omnibuf: negative WireMap count");
+    }
     var _count = real(_cnt_res.value.value);
+    if (_count < 0) {
+        return omnibuf_err("omnibuf: negative WireMap count");
+    }
     var _data_pos = _cnt_res.value.next_pos;
     var _rem = _end - _data_pos;
     if ((_count == 0 && _rem != 0) || _count > (_rem div 2)) {
@@ -135,8 +147,14 @@ function omnibuf_skip_value_fast(_buf, _pos, _end, _wt) {
             if (!_lr.ok) {
                 return _lr;
             }
+            if (_lr.value.value < int64(0)) {
+                return omnibuf_err("omnibuf: negative length-delimited field length");
+            }
             var _blen = real(_lr.value.value);
             var _start = _lr.value.next_pos;
+            if (_blen < 0) {
+                return omnibuf_err("omnibuf: negative length-delimited field length");
+            }
             if (_wt == OMNIBUF_WIRE_EXTENDED && _blen < 1) {
                 return omnibuf_err("omnibuf: WireExtended missing 1-byte subtype ID");
             }
@@ -188,10 +206,13 @@ function omnibuf_validate_field0_body(_buf, _pos, _end, _depth) {
             return _tr;
         }
         var _tag = _tr.value.value;
+        if (_tag < int64(0)) {
+            return omnibuf_err("omnibuf: invalid field tag inside Field #0 SchemaMeta");
+        }
         var _fnum = real(_tag >> int64(4));
         var _wt = real(_tag & int64(0x0F));
         _p = _tr.value.next_pos;
-        if (_fnum == 0 || _fnum > OMNIBUF_MAX_FIELD_NUM) {
+        if (_fnum <= 0 || _fnum > OMNIBUF_MAX_FIELD_NUM) {
             return omnibuf_err("omnibuf: invalid field number inside Field #0 SchemaMeta");
         }
         if (_fnum == 1) {
@@ -202,9 +223,12 @@ function omnibuf_validate_field0_body(_buf, _pos, _end, _depth) {
             if (!_sr.ok) {
                 return _sr;
             }
+            if (_sr.value.value < int64(0)) {
+                return omnibuf_err("omnibuf: negative SchemaMeta type_name length");
+            }
             var _slen = real(_sr.value.value);
             _p = _sr.value.next_pos;
-            if (_p + _slen > _end || !omnibuf_is_valid_utf8(_buf, _p, _slen)) {
+            if (_slen < 0 || _p + _slen > _end || !omnibuf_is_valid_utf8(_buf, _p, _slen)) {
                 return omnibuf_err("omnibuf: invalid UTF-8 in SchemaMeta type_name");
             }
             _p += _slen;
@@ -219,10 +243,13 @@ function omnibuf_validate_field0_body(_buf, _pos, _end, _depth) {
             if (!_mr.ok) {
                 return _mr;
             }
+            if (_mr.value.value < int64(0)) {
+                return omnibuf_err("omnibuf: negative SchemaMeta map length");
+            }
             var _mlen = real(_mr.value.value);
             var _mstart = _mr.value.next_pos;
             var _mend = _mstart + _mlen;
-            if (_mend > _end) {
+            if (_mlen < 0 || _mend > _end) {
                 return omnibuf_err("omnibuf: truncated SchemaMeta map");
             }
             var _mh = omnibuf_parse_map_header(_buf, _mstart, _mend);
@@ -239,6 +266,9 @@ function omnibuf_validate_field0_body(_buf, _pos, _end, _depth) {
                 if (!_kr.ok) {
                     return _kr;
                 }
+                if (_kr.value.value <= int64(0)) {
+                    return omnibuf_err("omnibuf: SchemaMeta key out of field number range");
+                }
                 var _knum = real(_kr.value.value);
                 if (_knum <= 0 || _knum > OMNIBUF_MAX_FIELD_NUM) {
                     return omnibuf_err("omnibuf: SchemaMeta key out of field number range");
@@ -248,9 +278,12 @@ function omnibuf_validate_field0_body(_buf, _pos, _end, _depth) {
                 if (!_vr.ok) {
                     return _vr;
                 }
+                if (_vr.value.value < int64(0)) {
+                    return omnibuf_err("omnibuf: negative SchemaMeta map value length");
+                }
                 var _vlen = real(_vr.value.value);
                 var _vstart = _vr.value.next_pos;
-                if (_vstart + _vlen > _mend) {
+                if (_vlen < 0 || _vstart + _vlen > _mend) {
                     return omnibuf_err("omnibuf: truncated SchemaMeta map value");
                 }
                 if (_fnum == 2) {
@@ -290,9 +323,12 @@ function omnibuf_validate_value(_buf, _pos, _end, _wt, _depth) {
         if (!_sr.ok) {
             return _sr;
         }
+        if (_sr.value.value < int64(0)) {
+            return omnibuf_err("omnibuf: negative WireString length");
+        }
         var _slen = real(_sr.value.value);
         var _sstart = _sr.value.next_pos;
-        if (_sstart + _slen > _end) {
+        if (_slen < 0 || _sstart + _slen > _end) {
             return omnibuf_err("omnibuf: truncated WireString");
         }
         if (!omnibuf_is_valid_utf8(_buf, _sstart, _slen)) {
@@ -305,9 +341,12 @@ function omnibuf_validate_value(_buf, _pos, _end, _wt, _depth) {
         if (!_lr.ok) {
             return _lr;
         }
+        if (_lr.value.value < int64(0)) {
+            return omnibuf_err("omnibuf: negative WireSubMsg length");
+        }
         var _blen = real(_lr.value.value);
         var _bstart = _lr.value.next_pos;
-        if (_bstart + _blen > _end) {
+        if (_blen < 0 || _bstart + _blen > _end) {
             return omnibuf_err("omnibuf: truncated WireSubMsg");
         }
         var _sub_res = omnibuf_validate_message(_buf, _bstart, _bstart + _blen, _depth + 1);
@@ -324,10 +363,13 @@ function omnibuf_validate_value(_buf, _pos, _end, _wt, _depth) {
         if (!_lr.ok) {
             return _lr;
         }
+        if (_lr.value.value < int64(0)) {
+            return omnibuf_err("omnibuf: negative WireArray length");
+        }
         var _blen = real(_lr.value.value);
         var _bstart = _lr.value.next_pos;
         var _bend = _bstart + _blen;
-        if (_bend > _end) {
+        if (_blen < 0 || _bend > _end) {
             return omnibuf_err("omnibuf: truncated WireArray");
         }
         var _ah = omnibuf_parse_array_header(_buf, _bstart, _bend);
@@ -355,10 +397,13 @@ function omnibuf_validate_value(_buf, _pos, _end, _wt, _depth) {
         if (!_lr.ok) {
             return _lr;
         }
+        if (_lr.value.value < int64(0)) {
+            return omnibuf_err("omnibuf: negative WireMap length");
+        }
         var _blen = real(_lr.value.value);
         var _bstart = _lr.value.next_pos;
         var _bend = _bstart + _blen;
-        if (_bend > _end) {
+        if (_blen < 0 || _bend > _end) {
             return omnibuf_err("omnibuf: truncated WireMap");
         }
         var _mh = omnibuf_parse_map_header(_buf, _bstart, _bend);
@@ -386,6 +431,9 @@ function omnibuf_validate_value(_buf, _pos, _end, _wt, _depth) {
         var _lr = omnibuf_read_varint(_buf, _pos, _end);
         if (!_lr.ok) {
             return _lr;
+        }
+        if (_lr.value.value < int64(0)) {
+            return omnibuf_err("omnibuf: invalid WireExtended payload length");
         }
         var _blen = real(_lr.value.value);
         var _bstart = _lr.value.next_pos;
@@ -415,10 +463,13 @@ function omnibuf_validate_message(_buf, _start = 0, _end = -1, _depth = 0) {
             return _tr;
         }
         var _tag = _tr.value.value;
+        if (_tag < int64(0)) {
+            return omnibuf_err("omnibuf: invalid negative field tag");
+        }
         var _fnum = real(_tag >> int64(4));
         var _wt = real(_tag & int64(0x0F));
         _pos = _tr.value.next_pos;
-        if (_fnum > OMNIBUF_MAX_FIELD_NUM) {
+        if (_fnum < 0 || _fnum > OMNIBUF_MAX_FIELD_NUM) {
             return omnibuf_err("omnibuf: field number exceeds maximum");
         }
         if (_fnum == 0) {
@@ -429,9 +480,12 @@ function omnibuf_validate_message(_buf, _start = 0, _end = -1, _depth = 0) {
             if (!_f0r.ok) {
                 return _f0r;
             }
+            if (_f0r.value.value < int64(0)) {
+                return omnibuf_err("omnibuf: negative Field #0 SchemaMeta length");
+            }
             var _f0len = real(_f0r.value.value);
             var _f0start = _f0r.value.next_pos;
-            if (_f0start + _f0len > _limit) {
+            if (_f0len < 0 || _f0start + _f0len > _limit) {
                 return omnibuf_err("omnibuf: truncated Field #0 SchemaMeta");
             }
             var _v0 = omnibuf_validate_field0_body(_buf, _f0start, _f0start + _f0len, _depth + 1);

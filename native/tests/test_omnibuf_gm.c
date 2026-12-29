@@ -501,6 +501,239 @@ static void test_zero_copy_view_and_arena(void) {
     ob_buf_free(&wire);
 }
 
+static void test_blind_json_mixed_arrays(void) {
+    ob_buf_t out;
+    ob_buf_init(&out);
+
+    const char *bad_cases[] = {
+        "{\"a\":[\"str\",123]}", "{\"a\":[123,\"str\"]}", "{\"a\":[null]}",
+        "{\"a\":[1,null]}",      "{\"a\":[true,1]}",      "{\"a\":[{\"x\":1},\"y\"]}",
+        "{\"a\":[[\"x\",1]]}",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+        ob_buf_reset(&out);
+        CHECK(ob_blind_encode_json(bad_cases[i], strlen(bad_cases[i]), false, &out) ==
+              OB_ERR_INVALID_ARG);
+    }
+
+    /* Numeric promotions remain valid. */
+    const char *ok_num = "{\"a\":[1,-2,3.5],\"b\":[-1,18446744073709551615]}";
+    ob_buf_reset(&out);
+    CHECK(ob_blind_encode_json(ok_num, strlen(ok_num), true, &out) == OB_OK);
+    ob_buf_t js;
+    ob_buf_init(&js);
+    CHECK(ob_blind_decode_json(out.data, out.len, &js) == OB_OK);
+    ob_buf_free(&js);
+    ob_buf_free(&out);
+}
+
+static void test_split_arrays_and_arena_limits(void) {
+    /* Build a packet with 1024 repeated 1-element Field #8 (prefixes) WireArray segments
+     * and 256 repeated 1-element Field #7 (tags) WireArray segments. */
+    ob_buf_t pkt;
+    ob_buf_init(&pkt);
+    for (uint32_t i = 0; i < 1024u; i++) {
+        CHECK(ob_buf_append_tag(&pkt, 8u, OB_WIRE_ARRAY));
+        size_t lp = ob_buf_begin_container(&pkt);
+        CHECK(ob_buf_push(&pkt, OB_WIRE_UINT));
+        CHECK(ob_buf_append_varint(&pkt, 1u));
+        CHECK(ob_buf_append_varint(&pkt, i));
+        CHECK(ob_buf_end_container(&pkt, lp));
+    }
+    for (uint32_t i = 0; i < 256u; i++) {
+        CHECK(ob_buf_append_tag(&pkt, 7u, OB_WIRE_ARRAY));
+        size_t lp = ob_buf_begin_container(&pkt);
+        CHECK(ob_buf_push(&pkt, OB_WIRE_STRING));
+        CHECK(ob_buf_append_varint(&pkt, 1u));
+        CHECK(ob_buf_append_string_payload(&pkt, "t", 1u));
+        CHECK(ob_buf_end_container(&pkt, lp));
+    }
+
+    /* Decode with tiny stack arena: geometric growth keeps overflow_bytes O(N), not O(N^2). */
+    uint8_t tiny[16];
+    ob_arena_t arena;
+    ob_arena_init(&arena, tiny, sizeof(tiny));
+    ob_peer_update_view_t view;
+    CHECK(ob_peer_update_decode_view(pkt.data, pkt.len, &arena, &view) == OB_OK);
+    CHECK(view.prefixes_len == 1024u);
+    CHECK(view.prefixes[0] == 0u && view.prefixes[1023] == 1023u);
+    CHECK(view.tags_len == 256u && view.tags[255].len == 1u && view.tags[255].data[0] == 't');
+    /* Without geometric doubling, 1024 segments would allocate ~2 MiB for prefixes alone.
+     * With doubling, total overflow is under 32 KiB. */
+    CHECK(arena.overflow_bytes < 32u * 1024u);
+    ob_arena_free(&arena);
+
+    /* Also verify owned decoder handles split repeated segments cleanly. */
+    ob_peer_update_t owned;
+    CHECK(ob_peer_update_decode(pkt.data, pkt.len, &owned) == OB_OK);
+    CHECK(owned.prefixes_len == 1024u && owned.prefixes[1023] == 1023u);
+    CHECK(owned.tags_len == 256u && owned.tags[255].len == 1u);
+    ob_peer_update_free(&owned);
+    ob_buf_free(&pkt);
+
+    /* Verify arena hard overflow cap rejects allocations beyond OB_ARENA_MAX_OVERFLOW_BYTES. */
+    ob_arena_t cap_arena;
+    ob_arena_init(&cap_arena, tiny, sizeof(tiny));
+    CHECK(ob_arena_alloc(&cap_arena, OB_ARENA_MAX_OVERFLOW_BYTES + 1u, 8u) == NULL);
+    CHECK(cap_arena.overflow_len == 0u && cap_arena.overflow_bytes == 0u);
+    ob_arena_free(&cap_arena);
+
+    /* Verify canonical fallback frees overflow blocks allocated before fallback. */
+    ob_buf_t fb_pkt;
+    ob_buf_init(&fb_pkt);
+    /* Field 7 tags (16 items -> overflows tiny 16B stack arena during canonical fast path) */
+    CHECK(ob_buf_append_tag(&fb_pkt, 7u, OB_WIRE_ARRAY));
+    size_t lp = ob_buf_begin_container(&fb_pkt);
+    CHECK(ob_buf_push(&fb_pkt, OB_WIRE_STRING));
+    CHECK(ob_buf_append_varint(&fb_pkt, 16u));
+    for (int i = 0; i < 16; i++) {
+        CHECK(ob_buf_append_string_payload(&fb_pkt, "ok", 2u));
+    }
+    CHECK(ob_buf_end_container(&fb_pkt, lp));
+    /* Trailing out-of-order Field 1 forces canonical view fast path to return false and fall back */
+    CHECK(ob_buf_append_tag(&fb_pkt, 1u, OB_WIRE_UINT));
+    CHECK(ob_buf_append_varint(&fb_pkt, 777u));
+
+    ob_arena_t fb_arena;
+    ob_arena_init(&fb_arena, tiny, sizeof(tiny));
+    ob_peer_update_view_t fb_view;
+    CHECK(ob_peer_update_decode_view(fb_pkt.data, fb_pkt.len, &fb_arena, &fb_view) == OB_OK);
+    CHECK(fb_view.asn == 777u && fb_view.tags_len == 16u);
+    /* Only the single fallback allocation should remain in overflow (not 2!). */
+    CHECK(fb_arena.overflow_len == 1u);
+    ob_arena_free(&fb_arena);
+    ob_buf_free(&fb_pkt);
+}
+
+static void test_struct_limits_and_element_caps(void) {
+    uint8_t dummy[1] = {0};
+    uint8_t stack_buf[64];
+    ob_arena_t arena;
+    ob_arena_init(&arena, stack_buf, sizeof(stack_buf));
+
+    ob_peer_update_t pu;
+    ob_peer_update_view_t puv;
+    ob_test_all_types_t tat;
+    ob_tree_node_t tn;
+    ob_nested_cluster_t nc;
+
+    /* All 5 struct decoders enforce OB_MAX_MESSAGE_BYTES upfront. */
+    size_t too_big = OB_MAX_MESSAGE_BYTES + 1u;
+    CHECK(ob_peer_update_decode(dummy, too_big, &pu) == OB_ERR_LIMIT_EXCEEDED);
+    CHECK(ob_peer_update_decode_view(dummy, too_big, &arena, &puv) == OB_ERR_LIMIT_EXCEEDED);
+    CHECK(ob_test_all_types_decode(dummy, too_big, &tat) == OB_ERR_LIMIT_EXCEEDED);
+    CHECK(ob_tree_node_decode(dummy, too_big, &tn) == OB_ERR_LIMIT_EXCEEDED);
+    CHECK(ob_nested_cluster_decode(dummy, too_big, &nc) == OB_ERR_LIMIT_EXCEEDED);
+
+    /* Canonical PeerUpdate fast paths enforce OB_MAX_TOTAL_ELEMENTS. */
+    size_t elem_cnt = OB_MAX_TOTAL_ELEMENTS + 1u;
+    size_t body_len = 1u + ob_varint_size((uint64_t)elem_cnt) + elem_cnt;
+    size_t pkt_len = 2u + ob_varint_size((uint64_t)body_len) + body_len;
+    uint8_t *big_pkt = (uint8_t *)malloc(pkt_len);
+    CHECK(big_pkt != NULL);
+    if (big_pkt != NULL) {
+        uint8_t *p = big_pkt;
+        /* Field 8 WireArray tag = {0x36, 0x02} */
+        *p++ = 0x36u;
+        *p++ = 0x02u;
+        p += ob_varint_encode((uint64_t)body_len, p);
+        *p++ = OB_WIRE_UINT;
+        p += ob_varint_encode((uint64_t)elem_cnt, p);
+        memset(p, 0x01, elem_cnt); /* 1-byte varint 0 */
+
+        CHECK(ob_peer_update_decode(big_pkt, pkt_len, &pu) == OB_ERR_LIMIT_EXCEEDED);
+        CHECK(ob_peer_update_decode_view(big_pkt, pkt_len, &arena, &puv) == OB_ERR_LIMIT_EXCEEDED);
+        CHECK(arena.overflow_len == 0u);
+        free(big_pkt);
+    }
+    ob_arena_free(&arena);
+}
+
+static void test_opaque_splice_submsg_hardening(void) {
+    ob_buf_t out;
+    ob_buf_init(&out);
+
+    /* 1. NULL and overflow guards */
+    uint8_t repl[2] = {0x21u, 0x03u}; /* field 1 uint = 1 */
+    CHECK(ob_opaque_splice(NULL, 4u, 1u, repl, sizeof(repl), &out) == OB_ERR_INVALID_ARG);
+    CHECK(ob_opaque_splice(repl, sizeof(repl), 1u, NULL, 4u, &out) == OB_ERR_INVALID_ARG);
+    CHECK(ob_opaque_splice(repl, sizeof(repl), 1u, repl, SIZE_MAX, &out) == OB_ERR_OUT_OF_MEMORY);
+    CHECK(ob_opaque_splice_submsg_field(NULL, 4u, 9u, 1u, repl, sizeof(repl), &out) ==
+          OB_ERR_INVALID_ARG);
+    CHECK(ob_opaque_splice_submsg_field(repl, sizeof(repl), 9u, 1u, repl, SIZE_MAX, &out) ==
+          OB_ERR_OUT_OF_MEMORY);
+
+    /* 2. Malformed inner submessage must fail instead of silently appending */
+    ob_buf_t bad_pkt;
+    ob_buf_init(&bad_pkt);
+    CHECK(ob_buf_append_tag(&bad_pkt, 9u, OB_WIRE_SUBMSG));
+    size_t lp = ob_buf_begin_container(&bad_pkt);
+    /* Truncated string inside inner submessage: tag field 1 string (0x35), len=50 (0x65), 1 byte */
+    CHECK(ob_buf_push(&bad_pkt, 0x35u));
+    CHECK(ob_buf_append_varint(&bad_pkt, 50u));
+    CHECK(ob_buf_push(&bad_pkt, 'x'));
+    CHECK(ob_buf_end_container(&bad_pkt, lp));
+
+    ob_buf_reset(&out);
+    CHECK(ob_opaque_splice_submsg_field(bad_pkt.data, bad_pkt.len, 9u, 3u, repl, sizeof(repl),
+                                        &out) == OB_ERR_TRUNCATED);
+    ob_buf_free(&bad_pkt);
+
+    /* 3. Duplicate occurrences of inner_fnum must all be stripped and replaced once */
+    ob_buf_t dup_pkt;
+    ob_buf_init(&dup_pkt);
+    CHECK(ob_buf_append_tag(&dup_pkt, 9u, OB_WIRE_SUBMSG));
+    size_t dlp = ob_buf_begin_container(&dup_pkt);
+    CHECK(ob_buf_append_tag(&dup_pkt, 3u, OB_WIRE_STRING));
+    CHECK(ob_buf_append_string_payload(&dup_pkt, "old1", 4u));
+    CHECK(ob_buf_append_tag(&dup_pkt, 4u, OB_WIRE_UINT));
+    CHECK(ob_buf_append_varint(&dup_pkt, 42u));
+    CHECK(ob_buf_append_tag(&dup_pkt, 3u, OB_WIRE_STRING));
+    CHECK(ob_buf_append_string_payload(&dup_pkt, "old2", 4u));
+    CHECK(ob_buf_end_container(&dup_pkt, dlp));
+
+    ob_buf_t new_f3;
+    ob_buf_init(&new_f3);
+    CHECK(ob_buf_append_tag(&new_f3, 3u, OB_WIRE_STRING));
+    CHECK(ob_buf_append_string_payload(&new_f3, "fresh", 5u));
+
+    ob_buf_reset(&out);
+    CHECK(ob_opaque_splice_submsg_field(dup_pkt.data, dup_pkt.len, 9u, 3u, new_f3.data, new_f3.len,
+                                        &out) == OB_OK);
+
+    /* Verify field 3 occurs once with value "fresh" and field 4 is preserved. */
+    const uint8_t *sub_ptr = NULL;
+    size_t sub_len = 0;
+    CHECK(ob_opaque_get_submsg(out.data, out.len, 9u, &sub_ptr, &sub_len));
+    const uint8_t *str_ptr = NULL;
+    size_t str_len = 0;
+    CHECK(ob_opaque_get_string(sub_ptr, sub_len, 3u, &str_ptr, &str_len));
+    CHECK(str_len == 5u && memcmp(str_ptr, "fresh", 5u) == 0);
+    uint64_t f4 = 0;
+    CHECK(ob_opaque_get_u64(sub_ptr, sub_len, 4u, &f4) && f4 == 42u);
+    /* Verify "old1" and "old2" were both stripped. */
+    size_t expected_inner_len = new_f3.len + 2u; /* new field 3 + field 4 (tag 0x81 + val 42) */
+    CHECK(sub_len == expected_inner_len);
+
+    ob_buf_free(&new_f3);
+    ob_buf_free(&dup_pkt);
+    ob_buf_free(&out);
+}
+
+static void test_ffi_varint_float_bounds(void) {
+    char buf[16];
+    CHECK(omnibuf_gm_varint_encode(NAN, buf, sizeof(buf)) < 0.0);
+    CHECK(omnibuf_gm_varint_encode(INFINITY, buf, sizeof(buf)) < 0.0);
+    CHECK(omnibuf_gm_varint_encode(-INFINITY, buf, sizeof(buf)) < 0.0);
+    CHECK(omnibuf_gm_varint_encode(-1.0, buf, sizeof(buf)) < 0.0);
+    CHECK(omnibuf_gm_varint_encode(18446744073709551616.0, buf, sizeof(buf)) < 0.0);
+    CHECK(omnibuf_gm_varint_encode(1e30, buf, sizeof(buf)) < 0.0);
+
+    /* Valid boundary values still encode cleanly. */
+    CHECK(omnibuf_gm_varint_encode(0.0, buf, sizeof(buf)) == 1.0);
+    CHECK(omnibuf_gm_varint_encode(18446744073709549568.0, buf, sizeof(buf)) == 9.0);
+}
+
 int main(void) {
     test_varint_and_zigzag();
     test_utf8_validation();
@@ -511,6 +744,11 @@ int main(void) {
     test_gamemaker_ffi_abi();
     test_simd_kernels();
     test_zero_copy_view_and_arena();
+    test_blind_json_mixed_arrays();
+    test_split_arrays_and_arena_limits();
+    test_struct_limits_and_element_caps();
+    test_opaque_splice_submsg_hardening();
+    test_ffi_varint_float_bounds();
 
     printf("test_omnibuf_gm: %d assertions passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

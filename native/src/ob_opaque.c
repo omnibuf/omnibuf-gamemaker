@@ -181,11 +181,51 @@ bool ob_opaque_get_submsg(const uint8_t *packet, size_t packet_len, uint32_t fie
     return true;
 }
 
+static ob_status_t opaque_find_field_checked(const uint8_t *packet, size_t packet_len,
+                                             uint32_t field_num, ob_opaque_field_t *out,
+                                             bool *found_out) {
+    *found_out = false;
+    if (OB_UNLIKELY(packet == NULL && packet_len > 0)) {
+        return OB_ERR_INVALID_ARG;
+    }
+    size_t pos = 0;
+    while (pos < packet_len) {
+        size_t tag_off = pos;
+        uint32_t fnum = 0;
+        uint8_t wt = 0;
+        if (OB_UNLIKELY(!decode_tag_inline(packet, packet_len, &pos, &fnum, &wt))) {
+            return OB_ERR_INVALID_TAG;
+        }
+        size_t payload_off = pos;
+        size_t next_pos = 0;
+        if (OB_UNLIKELY(!ob_hop_value_inline(packet, packet_len, pos, wt, &next_pos))) {
+            return OB_ERR_TRUNCATED;
+        }
+        if (fnum == field_num) {
+            if (out != NULL) {
+                out->field_num = fnum;
+                out->wire_type = wt;
+                out->tag_offset = tag_off;
+                out->payload_offset = payload_off;
+                out->end_offset = next_pos;
+            }
+            *found_out = true;
+        }
+        pos = next_pos;
+    }
+    return OB_OK;
+}
+
 ob_status_t ob_opaque_splice(const uint8_t *packet, size_t packet_len, uint32_t field_num,
                              const uint8_t *raw_replacement, size_t raw_replacement_len,
                              ob_buf_t *out) {
-    if (OB_UNLIKELY(out == NULL || field_num == 0 || field_num > OB_MAX_FIELD_NUM)) {
+    if (OB_UNLIKELY(out == NULL || field_num == 0 || field_num > OB_MAX_FIELD_NUM ||
+                    (packet == NULL && packet_len > 0) ||
+                    (raw_replacement == NULL && raw_replacement_len > 0))) {
         return OB_ERR_INVALID_ARG;
+    }
+    if (OB_UNLIKELY(raw_replacement_len > SIZE_MAX - packet_len)) {
+        return OB_ERR_OUT_OF_MEMORY;
     }
     if (OB_UNLIKELY(!ob_buf_reserve(out, packet_len + raw_replacement_len))) {
         return OB_ERR_OUT_OF_MEMORY;
@@ -240,37 +280,71 @@ ob_status_t ob_opaque_splice_submsg_field(const uint8_t *packet, size_t packet_l
                                           const uint8_t *inner_repl, size_t inner_repl_len,
                                           ob_buf_t *out) {
     if (OB_UNLIKELY(out == NULL || outer_fnum == 0 || outer_fnum > OB_MAX_FIELD_NUM ||
-                    inner_fnum == 0 || inner_fnum > OB_MAX_FIELD_NUM)) {
+                    inner_fnum == 0 || inner_fnum > OB_MAX_FIELD_NUM ||
+                    (packet == NULL && packet_len > 0) ||
+                    (inner_repl == NULL && inner_repl_len > 0))) {
         return OB_ERR_INVALID_ARG;
     }
+    if (OB_UNLIKELY(inner_repl_len > SIZE_MAX - packet_len)) {
+        return OB_ERR_OUT_OF_MEMORY;
+    }
 
-    /* Locate outer submessage span using fast header-hop (zero decoding of siblings). */
+    /* Locate outer submessage span using fast header-hop while validating outer framing. */
     ob_opaque_field_t outer;
-    if (!ob_opaque_find_field(packet, packet_len, outer_fnum, &outer) ||
-        outer.wire_type != OB_WIRE_SUBMSG) {
+    bool has_outer = false;
+    ob_status_t err = opaque_find_field_checked(packet, packet_len, outer_fnum, &outer, &has_outer);
+    if (err != OB_OK) {
+        return err;
+    }
+    if (!has_outer || outer.wire_type != OB_WIRE_SUBMSG) {
         return OB_ERR_INVALID_TAG;
     }
     uint64_t inner_len64 = 0;
     size_t outer_len_vn = ob_varint_decode_fast(
         packet + outer.payload_offset, outer.end_offset - outer.payload_offset, &inner_len64);
-    if (OB_UNLIKELY(outer_len_vn == 0)) {
+    if (OB_UNLIKELY(outer_len_vn == 0 ||
+                    inner_len64 !=
+                        (uint64_t)(outer.end_offset - outer.payload_offset - outer_len_vn))) {
         return OB_ERR_TRUNCATED;
     }
     const uint8_t *inner_buf = packet + outer.payload_offset + outer_len_vn;
     size_t inner_len = (size_t)inner_len64;
 
-    /* Locate inner field span inside the submessage. */
-    ob_opaque_field_t inner;
-    bool has_inner = ob_opaque_find_field(inner_buf, inner_len, inner_fnum, &inner);
+    /* Pass 1 over inner submessage: validate framing and measure removed bytes for all duplicates. */
+    size_t removed_inner = 0;
+    size_t ipos = 0;
+    while (ipos < inner_len) {
+        size_t tag_off = ipos;
+        uint32_t fnum = 0;
+        uint8_t wt = 0;
+        if (OB_UNLIKELY(!decode_tag_inline(inner_buf, inner_len, &ipos, &fnum, &wt))) {
+            return OB_ERR_INVALID_TAG;
+        }
+        size_t next_pos = 0;
+        if (OB_UNLIKELY(!ob_hop_value_inline(inner_buf, inner_len, ipos, wt, &next_pos))) {
+            return OB_ERR_TRUNCATED;
+        }
+        if (fnum == inner_fnum) {
+            removed_inner += (next_pos - tag_off);
+        }
+        ipos = next_pos;
+    }
 
-    size_t new_inner_len =
-        has_inner ? (inner_len - (inner.end_offset - inner.tag_offset) + inner_repl_len)
-                  : (inner_len + inner_repl_len);
+    size_t kept_inner = inner_len - removed_inner;
+    if (OB_UNLIKELY(inner_repl_len > SIZE_MAX - kept_inner)) {
+        return OB_ERR_OUT_OF_MEMORY;
+    }
+    size_t new_inner_len = kept_inner + inner_repl_len;
     uint64_t outer_tag_val = ((uint64_t)outer_fnum << 4) | (uint64_t)OB_WIRE_SUBMSG;
     size_t outer_tag_sz = ob_varint_size_inline(outer_tag_val);
     size_t outer_len_sz = ob_varint_size_inline((uint64_t)new_inner_len);
-    size_t total_out = outer.tag_offset + outer_tag_sz + outer_len_sz + new_inner_len +
-                       (packet_len - outer.end_offset);
+    size_t outer_tail = packet_len - outer.end_offset;
+    size_t fixed_part = outer.tag_offset + outer_tag_sz + outer_len_sz;
+    if (OB_UNLIKELY(new_inner_len > SIZE_MAX - fixed_part ||
+                    outer_tail > SIZE_MAX - (fixed_part + new_inner_len))) {
+        return OB_ERR_OUT_OF_MEMORY;
+    }
+    size_t total_out = fixed_part + new_inner_len + outer_tail;
 
     if (OB_UNLIKELY(!ob_buf_reserve(out, total_out))) {
         return OB_ERR_OUT_OF_MEMORY;
@@ -284,32 +358,42 @@ ob_status_t ob_opaque_splice_submsg_field(const uint8_t *packet, size_t packet_l
     dst = ob_put_varint_fast(dst, outer_tag_val);
     dst = ob_put_varint_fast(dst, (uint64_t)new_inner_len);
 
-    if (has_inner) {
-        if (inner.tag_offset > 0) {
-            memcpy(dst, inner_buf, inner.tag_offset);
-            dst += inner.tag_offset;
+    /* Pass 2 over inner submessage: strip all occurrences of inner_fnum and emit replacement once. */
+    bool emitted = false;
+    size_t copy_start = 0;
+    ipos = 0;
+    while (ipos < inner_len) {
+        size_t tag_off = ipos;
+        uint32_t fnum = 0;
+        uint8_t wt = 0;
+        decode_tag_inline(inner_buf, inner_len, &ipos, &fnum, &wt);
+        size_t next_pos = 0;
+        ob_hop_value_inline(inner_buf, inner_len, ipos, wt, &next_pos);
+        if (fnum == inner_fnum) {
+            size_t chunk = tag_off - copy_start;
+            if (chunk > 0) {
+                memcpy(dst, inner_buf + copy_start, chunk);
+                dst += chunk;
+            }
+            if (!emitted && inner_repl_len > 0) {
+                memcpy(dst, inner_repl, inner_repl_len);
+                dst += inner_repl_len;
+                emitted = true;
+            }
+            copy_start = next_pos;
         }
-        if (inner_repl_len > 0) {
-            memcpy(dst, inner_repl, inner_repl_len);
-            dst += inner_repl_len;
-        }
-        size_t inner_tail = inner_len - inner.end_offset;
-        if (inner_tail > 0) {
-            memcpy(dst, inner_buf + inner.end_offset, inner_tail);
-            dst += inner_tail;
-        }
-    } else {
-        if (inner_len > 0) {
-            memcpy(dst, inner_buf, inner_len);
-            dst += inner_len;
-        }
-        if (inner_repl_len > 0) {
-            memcpy(dst, inner_repl, inner_repl_len);
-            dst += inner_repl_len;
-        }
+        ipos = next_pos;
+    }
+    size_t inner_tail = inner_len - copy_start;
+    if (inner_tail > 0) {
+        memcpy(dst, inner_buf + copy_start, inner_tail);
+        dst += inner_tail;
+    }
+    if (!emitted && inner_repl_len > 0) {
+        memcpy(dst, inner_repl, inner_repl_len);
+        dst += inner_repl_len;
     }
 
-    size_t outer_tail = packet_len - outer.end_offset;
     if (outer_tail > 0) {
         memcpy(dst, packet + outer.end_offset, outer_tail);
         dst += outer_tail;
