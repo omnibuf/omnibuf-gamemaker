@@ -88,7 +88,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y llvm
+          LIPO="$(command -v llvm-lipo || ls /usr/bin/llvm-lipo-* /usr/lib/llvm-*/bin/llvm-lipo 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$LIPO" ]]; then
+            sudo apt-get update && sudo apt-get install -y llvm
+            LIPO="$(command -v llvm-lipo || ls /usr/bin/llvm-lipo-* /usr/lib/llvm-*/bin/llvm-lipo 2>/dev/null | sort -V | tail -n 1)"
+          fi
           mkdir -p build
           SRCS=(
             native/src/ob_wire.c
@@ -106,10 +110,10 @@ jobs:
           )
           mise exec zig@0.17.1 -- zig cc -target aarch64-macos "${CFLAGS[@]}" "${SRCS[@]}" -o build/libomnibuf_gm.arm64.dylib
           mise exec zig@0.17.1 -- zig cc -target x86_64-macos "${CFLAGS[@]}" "${SRCS[@]}" -o build/libomnibuf_gm.x86_64.dylib
-          llvm-lipo -create -output build/libomnibuf_gm.dylib build/libomnibuf_gm.arm64.dylib build/libomnibuf_gm.x86_64.dylib
+          "$LIPO" -create -output build/libomnibuf_gm.dylib build/libomnibuf_gm.arm64.dylib build/libomnibuf_gm.x86_64.dylib
           rm -f build/libomnibuf_gm.arm64.dylib build/libomnibuf_gm.x86_64.dylib
-          llvm-lipo -info build/libomnibuf_gm.dylib
-          llvm-lipo build/libomnibuf_gm.dylib -verify_arch arm64 x86_64
+          "$LIPO" -info build/libomnibuf_gm.dylib
+          "$LIPO" build/libomnibuf_gm.dylib -verify_arch arm64 x86_64
 
       - name: Configure and build libomnibuf_gm (Release)
         if: matrix.os_label != 'macos-universal'
