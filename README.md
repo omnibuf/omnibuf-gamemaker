@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/omnibuf/omnibuf-gamemaker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/omnibuf/omnibuf-gamemaker/actions/workflows/ci.yml?query=branch%3Amain)
 [![GitHub Release](https://img.shields.io/github/v/release/omnibuf/omnibuf-gamemaker?label=release%20.yymps)](https://github.com/omnibuf/omnibuf-gamemaker/releases/latest)
-[![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec)
+[![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec/v1)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com/gamemaker)
 
-Pure GML runtime, GameMaker local package (`.yymps`), and C99 native extension (`libomnibuf_gm`) for [OmniBuf Wire Specification v1](https://omnibuf.com/spec).
+Pure GML runtime, GameMaker local package (`.yymps`), and C99 native extension (`libomnibuf_gm`) for [OmniBuf Wire Specification v1](https://omnibuf.com/spec/v1).
 
 ## Install
 
