@@ -3261,7 +3261,10 @@ static ob_status_t tree_node_encode_inner(const ob_tree_node_t *m, bool self_des
             return OB_ERR_OUT_OF_MEMORY;
         }
     }
-    if (m->has_children || m->children_len > 0) {
+    if (depth + 1u > OB_MAX_NESTING_DEPTH) {
+        return OB_ERR_DEPTH_EXCEEDED;
+    }
+    {
         if (!ob_buf_append_tag(out, 5u, OB_WIRE_ARRAY)) {
             return OB_ERR_OUT_OF_MEMORY;
         }
@@ -3284,7 +3287,7 @@ static ob_status_t tree_node_encode_inner(const ob_tree_node_t *m, bool self_des
             return OB_ERR_OUT_OF_MEMORY;
         }
     }
-    if (m->has_branches || m->branches_len > 0) {
+    {
         if (!ob_buf_append_tag(out, 6u, OB_WIRE_ARRAY)) {
             return OB_ERR_OUT_OF_MEMORY;
         }
@@ -3307,7 +3310,7 @@ static ob_status_t tree_node_encode_inner(const ob_tree_node_t *m, bool self_des
             return OB_ERR_OUT_OF_MEMORY;
         }
     }
-    return encode_map_str_u64_opt(out, 7u, &m->labels, m->has_labels);
+    return encode_map_str_u64_opt(out, 7u, &m->labels, true);
 }
 
 ob_status_t ob_tree_node_encode(const ob_tree_node_t *m, bool self_describing, ob_buf_t *out) {

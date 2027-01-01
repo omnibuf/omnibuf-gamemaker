@@ -734,6 +734,37 @@ static void test_ffi_varint_float_bounds(void) {
     CHECK(omnibuf_gm_varint_encode(18446744073709549568.0, buf, sizeof(buf)) == 9.0);
 }
 
+static void test_tree_node_depth_32_boundary(void) {
+    /* Crucible regression 0496b18c0f86ef0b: 32 nested primary submessages (leaf id=1 at depth 32).
+     * Decode succeeds (depth 32 <= MaxNestingDepth=32), but re-encoding TreeNode's non-omitempty
+     * children/branches/labels containers at depth 33 must return OB_ERR_DEPTH_EXCEEDED. */
+    static const uint8_t depth32_pkt[66] = {
+        0x99, 0x81, 0x99, 0x7d, 0x99, 0x79, 0x99, 0x75, 0x99, 0x71, 0x99, 0x6d, 0x99, 0x69,
+        0x99, 0x65, 0x99, 0x61, 0x99, 0x5d, 0x99, 0x59, 0x99, 0x55, 0x99, 0x51, 0x99, 0x4d,
+        0x99, 0x49, 0x99, 0x45, 0x99, 0x41, 0x99, 0x3d, 0x99, 0x39, 0x99, 0x35, 0x99, 0x31,
+        0x99, 0x2d, 0x99, 0x29, 0x99, 0x25, 0x99, 0x21, 0x99, 0x1d, 0x99, 0x19, 0x99, 0x15,
+        0x99, 0x11, 0x99, 0x0d, 0x99, 0x09, 0x99, 0x05, 0x21, 0x03,
+    };
+
+    ob_tree_node_t tn32;
+    CHECK(ob_tree_node_decode(depth32_pkt, sizeof(depth32_pkt), &tn32) == OB_OK);
+    ob_buf_t out;
+    ob_buf_init(&out);
+    CHECK(ob_tree_node_encode(&tn32, false, &out) == OB_ERR_DEPTH_EXCEEDED);
+    ob_tree_node_free(&tn32);
+
+    /* Depth 31 (64 bytes): both decode and re-encode succeed, and output validates cleanly. */
+    ob_tree_node_t tn31;
+    CHECK(ob_tree_node_decode(depth32_pkt + 2, sizeof(depth32_pkt) - 2, &tn31) == OB_OK);
+    ob_buf_reset(&out);
+    CHECK(ob_tree_node_encode(&tn31, false, &out) == OB_OK);
+    ob_decode_state_t st;
+    ob_decode_state_init(&st);
+    CHECK(ob_validate_message(out.data, out.len, 0u, &st) == OB_OK);
+    ob_tree_node_free(&tn31);
+    ob_buf_free(&out);
+}
+
 int main(void) {
     test_varint_and_zigzag();
     test_utf8_validation();
@@ -749,6 +780,7 @@ int main(void) {
     test_struct_limits_and_element_caps();
     test_opaque_splice_submsg_hardening();
     test_ffi_varint_float_bounds();
+    test_tree_node_depth_32_boundary();
 
     printf("test_omnibuf_gm: %d assertions passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
