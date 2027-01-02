@@ -765,6 +765,428 @@ static void test_tree_node_depth_32_boundary(void) {
     ob_buf_free(&out);
 }
 
+static void test_status_and_wire_primitives(void) {
+    /* ob_status_string covers all known codes plus unknown fallback */
+    for (int s = (int)OB_OK; s <= (int)OB_ERR_INVALID_ARG; s++) {
+        const char *str = ob_status_string((ob_status_t)s);
+        CHECK(str != NULL && str[0] != '\0');
+    }
+    CHECK(ob_status_string((ob_status_t)999) != NULL);
+
+    /* Little-endian fixed-width and float bit helpers + ob_buf_append_* */
+    ob_buf_t b;
+    ob_buf_init(&b);
+    CHECK(ob_buf_append_str(&b, "hi"));
+    CHECK(ob_buf_append_u32_le(&b, 0x12345678u));
+    CHECK(ob_buf_append_u64_le(&b, 0x0102030405060708ULL));
+    CHECK(ob_buf_append_f32_le(&b, -3.25f));
+    CHECK(ob_buf_append_f64_le(&b, 123.456));
+    CHECK(b.len == 2u + 4u + 8u + 4u + 8u);
+    CHECK(memcmp(b.data, "hi", 2u) == 0);
+    CHECK(ob_read_u32_le(b.data + 2u) == 0x12345678u);
+    CHECK(ob_read_u64_le(b.data + 6u) == 0x0102030405060708ULL);
+    CHECK(ob_bits_to_f32(ob_read_u32_le(b.data + 14u)) == -3.25f);
+    CHECK(ob_bits_to_f64(ob_read_u64_le(b.data + 18u)) == 123.456);
+    CHECK(ob_f32_to_bits(ob_bits_to_f32(0x3F800000u)) == 0x3F800000u);
+    CHECK(ob_f64_to_bits(ob_bits_to_f64(0x3FF0000000000000ULL)) == 0x3FF0000000000000ULL);
+    ob_buf_free(&b);
+
+    /* Map key/value wire type validity */
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_UINT));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_SINT));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_STRING));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_FIXED32));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_FIXED64));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_SFIXED32));
+    CHECK(ob_is_valid_map_key_wt(OB_WIRE_SFIXED64));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_FLOAT32));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_FLOAT64));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_SUBMSG));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_ARRAY));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_MAP));
+    CHECK(!ob_is_valid_map_key_wt(OB_WIRE_EXTENDED));
+    CHECK(!ob_is_valid_map_key_wt(16u));
+
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_UINT));
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_STRING));
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_SUBMSG));
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_ARRAY));
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_MAP));
+    CHECK(ob_is_valid_map_val_wt(OB_WIRE_EXTENDED));
+    CHECK(!ob_is_valid_map_val_wt(OB_WIRE_BOOL_TRUE));
+    CHECK(!ob_is_valid_map_val_wt(16u));
+
+    /* Array & Map header parsing (valid + malformed) */
+    {
+        uint8_t arr_ok[4] = {OB_WIRE_UINT, 0x05u, 0x01u, 0x03u}; /* count = 2, values 0, 1 */
+        ob_array_hdr_t ah;
+        CHECK(ob_parse_array_header(arr_ok, sizeof(arr_ok), &ah));
+        CHECK(ah.elem_wt == OB_WIRE_UINT && ah.count == 2u && ah.body_pos == 2u);
+        CHECK(!ob_parse_array_header(arr_ok, 0u, &ah));
+        CHECK(!ob_parse_array_header(arr_ok, 1u, &ah));
+        uint8_t arr_bad_wt[2] = {OB_WIRE_BOOL_TRUE, 0x01u};
+        CHECK(!ob_parse_array_header(arr_bad_wt, sizeof(arr_bad_wt), &ah));
+
+        uint8_t map_ok[5] = {OB_WIRE_STRING, OB_WIRE_UINT, 0x03u, 0x01u, 0x01u}; /* count = 1 */
+        ob_map_hdr_t mh;
+        CHECK(ob_parse_map_header(map_ok, sizeof(map_ok), &mh));
+        CHECK(mh.key_wt == OB_WIRE_STRING && mh.val_wt == OB_WIRE_UINT && mh.count == 1u &&
+              mh.body_pos == 3u);
+        CHECK(!ob_parse_map_header(map_ok, 1u, &mh));
+        uint8_t map_bad_key[3] = {OB_WIRE_FLOAT32, OB_WIRE_UINT, 0x03u};
+        CHECK(!ob_parse_map_header(map_bad_key, sizeof(map_bad_key), &mh));
+    }
+
+    /* ob_skip_value_fast across wire types and truncation */
+    {
+        uint8_t f32[4] = {0, 0, 0, 0};
+        uint8_t f64[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        size_t next = 0;
+        CHECK(ob_skip_value_fast(f32, 0u, 0u, OB_WIRE_BOOL_TRUE, &next) == OB_OK && next == 0u);
+        CHECK(ob_skip_value_fast(f32, 4u, 0u, OB_WIRE_FIXED32, &next) == OB_OK && next == 4u);
+        CHECK(ob_skip_value_fast(f32, 3u, 0u, OB_WIRE_FIXED32, &next) == OB_ERR_TRUNCATED);
+        CHECK(ob_skip_value_fast(f64, 8u, 0u, OB_WIRE_FLOAT64, &next) == OB_OK && next == 8u);
+        CHECK(ob_skip_value_fast(f64, 7u, 0u, OB_WIRE_FIXED64, &next) == OB_ERR_TRUNCATED);
+        uint8_t str_p[4] = {0x07u, 'a', 'b', 'c'}; /* len = 3 */
+        CHECK(ob_skip_value_fast(str_p, 4u, 0u, OB_WIRE_STRING, &next) == OB_OK && next == 4u);
+        CHECK(ob_skip_value_fast(str_p, 3u, 0u, OB_WIRE_STRING, &next) == OB_ERR_TRUNCATED);
+    }
+}
+
+static void test_malformed_wire_validation(void) {
+    ob_decode_state_t st;
+
+    /* 1. Invalid Field #0 wire type (UINT instead of SUBMSG) */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        CHECK(ob_buf_append_tag(&b, 0u, OB_WIRE_UINT));
+        CHECK(ob_buf_append_varint(&b, 1u));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_FIELD0_INVALID);
+        ob_buf_free(&b);
+    }
+
+    /* 2. Field #0 containing non-string value */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        CHECK(ob_buf_push(&b, OB_FIELD0_TAG_BYTE));
+        size_t lp = ob_buf_begin_container(&b);
+        CHECK(ob_buf_append_tag(&b, 1u, OB_WIRE_UINT));
+        CHECK(ob_buf_append_varint(&b, 42u));
+        CHECK(ob_buf_end_container(&b, lp));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_FIELD0_INVALID);
+        ob_buf_free(&b);
+    }
+
+    /* 3. Invalid UTF-8 in WireString */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        CHECK(ob_buf_append_tag(&b, 1u, OB_WIRE_STRING));
+        const char bad_utf8[2] = {(char)0xC0, (char)0x80};
+        CHECK(ob_buf_append_string_payload(&b, bad_utf8, 2u));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_INVALID_UTF8);
+        ob_buf_free(&b);
+    }
+
+    /* 4. Trailing bytes inside WireArray container */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        CHECK(ob_buf_append_tag(&b, 1u, OB_WIRE_ARRAY));
+        size_t lp = ob_buf_begin_container(&b);
+        CHECK(ob_buf_push(&b, OB_WIRE_UINT));
+        CHECK(ob_buf_append_varint(&b, 1u)); /* count = 1 */
+        CHECK(ob_buf_append_varint(&b, 7u));
+        CHECK(ob_buf_push(&b, 0xFFu)); /* extra trailing byte */
+        CHECK(ob_buf_end_container(&b, lp));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_TRAILING_BYTES);
+        ob_buf_free(&b);
+    }
+
+    /* 5. Invalid map key wire type inside WireMap */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        CHECK(ob_buf_append_tag(&b, 1u, OB_WIRE_MAP));
+        size_t lp = ob_buf_begin_container(&b);
+        CHECK(ob_buf_push(&b, OB_WIRE_FLOAT64));
+        CHECK(ob_buf_push(&b, OB_WIRE_UINT));
+        CHECK(ob_buf_append_varint(&b, 0u));
+        CHECK(ob_buf_end_container(&b, lp));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_INVALID_CONTAINER);
+        ob_buf_free(&b);
+    }
+
+    /* 6. Field number > OB_MAX_FIELD_NUM */
+    {
+        ob_buf_t b;
+        ob_buf_init(&b);
+        uint64_t bad_tag = (((uint64_t)OB_MAX_FIELD_NUM + 1ULL) << 4) | OB_WIRE_UINT;
+        CHECK(ob_buf_append_varint(&b, bad_tag));
+        CHECK(ob_buf_append_varint(&b, 1u));
+        ob_decode_state_init(&st);
+        CHECK(ob_validate_message(b.data, b.len, 0u, &st) == OB_ERR_INVALID_TAG);
+        ob_buf_free(&b);
+    }
+}
+
+static void test_opaque_find_two_and_remove(void) {
+    ob_buf_t pkt;
+    ob_buf_init(&pkt);
+    CHECK(ob_buf_append_tag(&pkt, 1u, OB_WIRE_UINT));
+    CHECK(ob_buf_append_varint(&pkt, 10u));
+    CHECK(ob_buf_append_tag(&pkt, 2u, OB_WIRE_STRING));
+    CHECK(ob_buf_append_string_payload(&pkt, "first", 5u));
+    CHECK(ob_buf_append_tag(&pkt, 2u, OB_WIRE_STRING));
+    CHECK(ob_buf_append_string_payload(&pkt, "second", 6u));
+
+    ob_opaque_field_t fa, fb;
+    bool found_a = false, found_b = false, dup_b = false;
+    CHECK(ob_opaque_find_two(pkt.data, pkt.len, 1u, &fa, &found_a, 2u, &fb, &found_b, &dup_b));
+    CHECK(found_a && fa.wire_type == OB_WIRE_UINT);
+    CHECK(found_b && fb.wire_type == OB_WIRE_STRING && dup_b);
+
+    /* Missing field and wrong wire type return false */
+    uint64_t u64 = 0;
+    const uint8_t *sp = NULL;
+    size_t sl = 0;
+    CHECK(!ob_opaque_get_u64(pkt.data, pkt.len, 99u, &u64));
+    CHECK(!ob_opaque_get_u64(pkt.data, pkt.len, 2u, &u64));
+    CHECK(!ob_opaque_get_string(pkt.data, pkt.len, 1u, &sp, &sl));
+    CHECK(!ob_opaque_get_submsg(pkt.data, pkt.len, 1u, &sp, &sl));
+
+    /* Splice with empty replacement removes all occurrences of field 2 */
+    ob_buf_t removed;
+    ob_buf_init(&removed);
+    CHECK(ob_opaque_splice(pkt.data, pkt.len, 2u, NULL, 0u, &removed) == OB_OK);
+    CHECK(!ob_opaque_get_string(removed.data, removed.len, 2u, &sp, &sl));
+    CHECK(ob_opaque_get_u64(removed.data, removed.len, 1u, &u64) && u64 == 10u);
+
+    /* Splice non-existent field 3 appends it */
+    ob_buf_t f3;
+    ob_buf_init(&f3);
+    CHECK(ob_buf_append_tag(&f3, 3u, OB_WIRE_UINT));
+    CHECK(ob_buf_append_varint(&f3, 333u));
+    ob_buf_t appended;
+    ob_buf_init(&appended);
+    CHECK(ob_opaque_splice(removed.data, removed.len, 3u, f3.data, f3.len, &appended) == OB_OK);
+    CHECK(ob_opaque_get_u64(appended.data, appended.len, 3u, &u64) && u64 == 333u);
+
+    ob_buf_free(&appended);
+    ob_buf_free(&f3);
+    ob_buf_free(&removed);
+    ob_buf_free(&pkt);
+}
+
+static void test_blind_json_edge_cases(void) {
+    ob_buf_t wire;
+    ob_buf_init(&wire);
+    ob_buf_t js;
+    ob_buf_init(&js);
+
+    /* Empty message decodes to "{}" */
+    CHECK(ob_blind_decode_json(NULL, 0u, &js) == OB_OK);
+    CHECK(ob_buf_push(&js, '\0'));
+    CHECK(strcmp((const char *)js.data, "{}") == 0);
+
+    /* Non-finite floats (NaN / Inf) must return OB_ERR_NON_FINITE_FLOAT */
+    CHECK(ob_buf_append_tag(&wire, 1u, OB_WIRE_FLOAT32));
+    CHECK(ob_buf_append_f32_le(&wire, NAN));
+    ob_buf_reset(&js);
+    CHECK(ob_blind_decode_json(wire.data, wire.len, &js) == OB_ERR_NON_FINITE_FLOAT);
+
+    ob_buf_reset(&wire);
+    CHECK(ob_buf_append_tag(&wire, 1u, OB_WIRE_FLOAT64));
+    CHECK(ob_buf_append_f64_le(&wire, INFINITY));
+    ob_buf_reset(&js);
+    CHECK(ob_blind_decode_json(wire.data, wire.len, &js) == OB_ERR_NON_FINITE_FLOAT);
+
+    /* Invalid JSON syntax and non-object root */
+    ob_buf_reset(&wire);
+    CHECK(ob_blind_encode_json("{bad", 4u, false, &wire) == OB_ERR_JSON_SYNTAX);
+    ob_buf_reset(&wire);
+    CHECK(ob_blind_encode_json("[1,2,3]", 7u, false, &wire) == OB_ERR_JSON_SYNTAX);
+
+    /* Empty JSON object round-trip */
+    ob_buf_reset(&wire);
+    CHECK(ob_blind_encode_json("{}", 2u, false, &wire) == OB_OK);
+    CHECK(wire.len == 0u);
+
+    /* Escaped strings round-trip */
+    const char *esc = "{\"s\":\"a\\nb\\\"c\\\\d\"}";
+    ob_buf_reset(&wire);
+    CHECK(ob_blind_encode_json(esc, strlen(esc), true, &wire) == OB_OK);
+    ob_buf_reset(&js);
+    CHECK(ob_blind_decode_json(wire.data, wire.len, &js) == OB_OK);
+    CHECK(ob_buf_push(&js, '\0'));
+    CHECK(strcmp((const char *)js.data, esc) == 0);
+
+    ob_buf_free(&js);
+    ob_buf_free(&wire);
+}
+
+static void test_struct_roundtrips(void) {
+    /* 1. TestAllTypes round-trip (non-self-describing and self-describing) */
+    ob_test_all_types_t src;
+    memset(&src, 0, sizeof(src));
+    src.f1_uint32 = 42u;
+    src.f2_uint64 = 9876543210ULL;
+    src.f3_sint32 = -123;
+    src.f4_sint64 = -9876543210LL;
+    src.f5_bool = true;
+    src.f6_string.data = "hello";
+    src.f6_string.len = 5u;
+    uint8_t raw_bytes[3] = {0xDEu, 0xADu, 0xBEu};
+    src.f7_bytes.data = raw_bytes;
+    src.f7_bytes.len = 3u;
+    src.has_f8_sub_msg = true;
+    src.f8_sub_msg.id = 7u;
+    src.f8_sub_msg.label.data = "sub";
+    src.f8_sub_msg.label.len = 3u;
+    src.f8_sub_msg.flag = true;
+    src.f8_sub_msg.score = -55;
+    ob_str_t sarr[2] = {{"x", 1u}, {"yy", 2u}};
+    src.f9_string_arr = sarr;
+    src.f9_string_arr_len = 2u;
+    uint32_t uarr[3] = {1u, 200u, 30000u};
+    src.f10_uint32_arr = uarr;
+    src.f10_uint32_arr_len = 3u;
+    ob_all_types_submsg_t smarr[1] = {{9u, {"item", 4u}, false, 100}};
+    src.f11_sub_msg_arr = smarr;
+    src.f11_sub_msg_arr_len = 1u;
+    ob_map_str_u64_entry_t mentries[2] = {{{"a", 1u}, 10u}, {{"b", 1u}, 20u}};
+    src.f12_map_str_uint.items = mentries;
+    src.f12_map_str_uint.len = 2u;
+    src.f12_map_str_uint.cap = 2u;
+    src.f13_float32 = 1.5f;
+    src.f14_float64 = -2.25;
+    src.f15_fixed32 = 0xCAFEBABEu;
+    src.f16_fixed64 = 0x0123456789ABCDEFULL;
+    src.f20_overflow_str.data = "overflow";
+    src.f20_overflow_str.len = 8u;
+
+    for (int sd = 0; sd < 2; sd++) {
+        ob_buf_t wire;
+        ob_buf_init(&wire);
+        CHECK(ob_test_all_types_encode(&src, sd != 0, &wire) == OB_OK);
+        ob_test_all_types_t dec;
+        CHECK(ob_test_all_types_decode(wire.data, wire.len, &dec) == OB_OK);
+        CHECK(dec.f1_uint32 == 42u && dec.f2_uint64 == 9876543210ULL);
+        CHECK(dec.f3_sint32 == -123 && dec.f4_sint64 == -9876543210LL && dec.f5_bool);
+        CHECK(dec.f6_string.len == 5u && memcmp(dec.f6_string.data, "hello", 5u) == 0);
+        CHECK(dec.f7_bytes.len == 3u && memcmp(dec.f7_bytes.data, raw_bytes, 3u) == 0);
+        CHECK(dec.has_f8_sub_msg && dec.f8_sub_msg.id == 7u && dec.f8_sub_msg.score == -55);
+        CHECK(dec.f9_string_arr_len == 2u && dec.f10_uint32_arr_len == 3u &&
+              dec.f10_uint32_arr[2] == 30000u);
+        CHECK(dec.f11_sub_msg_arr_len == 1u && dec.f11_sub_msg_arr[0].id == 9u);
+        CHECK(dec.f12_map_str_uint.len == 2u);
+        CHECK(dec.f13_float32 == 1.5f && dec.f14_float64 == -2.25);
+        CHECK(dec.f15_fixed32 == 0xCAFEBABEu && dec.f16_fixed64 == 0x0123456789ABCDEFULL);
+        CHECK(dec.f20_overflow_str.len == 8u &&
+              memcmp(dec.f20_overflow_str.data, "overflow", 8u) == 0);
+        ob_test_all_types_free(&dec);
+        ob_buf_free(&wire);
+    }
+
+    /* 2. NestedCluster round-trip */
+    uint32_t ips[2] = {0x0A000001u, 0x0A000002u};
+    ob_nested_nic_t nic = {1u, {"aa:bb:cc:dd:ee:ff", 17u}, ips, 2u};
+    ob_nested_server_t srv = {100u, {"srv-01", 6u}, &nic, 1u};
+    ob_nested_rack_t rack = {5u, {"us-east-1a", 10u}, &srv, 1u};
+    ob_nested_cluster_t nc = {{"prod-east", 9u}, &rack, 1u, 999ULL};
+
+    ob_buf_t nc_wire;
+    ob_buf_init(&nc_wire);
+    CHECK(ob_nested_cluster_encode(&nc, true, &nc_wire) == OB_OK);
+    ob_nested_cluster_t nc_dec;
+    CHECK(ob_nested_cluster_decode(nc_wire.data, nc_wire.len, &nc_dec) == OB_OK);
+    CHECK(nc_dec.epoch == 999ULL && nc_dec.cluster_name.len == 9u);
+    CHECK(nc_dec.racks_len == 1u && nc_dec.racks[0].rack_id == 5u);
+    CHECK(nc_dec.racks[0].servers_len == 1u && nc_dec.racks[0].servers[0].server_id == 100u);
+    CHECK(nc_dec.racks[0].servers[0].nics_len == 1u &&
+          nc_dec.racks[0].servers[0].nics[0].ips_len == 2u &&
+          nc_dec.racks[0].servers[0].nics[0].ips[1] == 0x0A000002u);
+    ob_nested_cluster_free(&nc_dec);
+    ob_buf_free(&nc_wire);
+
+    /* 3. Direct ob_location_encode + ob_arena_reset */
+    ob_location_t loc;
+    memset(&loc, 0, sizeof(loc));
+    loc.region.data = "ap-east-1";
+    loc.region.len = 9u;
+    loc.rack = 12u;
+    ob_buf_t loc_wire;
+    ob_buf_init(&loc_wire);
+    CHECK(ob_location_encode(&loc, &loc_wire) == OB_OK);
+    ob_decode_state_t st;
+    ob_decode_state_init(&st);
+    CHECK(ob_validate_message(loc_wire.data, loc_wire.len, 0u, &st) == OB_OK);
+    ob_buf_free(&loc_wire);
+
+    uint8_t stack[32];
+    ob_arena_t a;
+    ob_arena_init(&a, stack, sizeof(stack));
+    CHECK(ob_arena_alloc(&a, 16u, 8u) != NULL);
+    CHECK(ob_arena_alloc(&a, 64u, 8u) != NULL);
+    CHECK(a.overflow_len == 1u);
+    ob_arena_reset(&a);
+    CHECK(a.pos == 0u && a.overflow_len == 0u && a.overflow_bytes == 0u);
+    ob_arena_free(&a);
+}
+
+static void test_gamemaker_ffi_error_paths(void) {
+    char small[2];
+    char out[64];
+
+    /* validate: empty buffer is valid, invalid args return 0.0 */
+    CHECK(omnibuf_gm_validate(NULL, 0.0) == 1.0);
+    CHECK(omnibuf_gm_validate(NULL, 4.0) == 0.0);
+    CHECK(omnibuf_gm_validate(small, -1.0) == 0.0);
+    CHECK(omnibuf_gm_validate(small, NAN) == 0.0);
+
+    /* decode_blind_json: invalid args and bad wire return "" with error set */
+    CHECK(omnibuf_gm_decode_blind_json(NULL, 4.0)[0] == '\0');
+    CHECK(omnibuf_gm_last_error()[0] != '\0');
+    const char bad[1] = {0x08};
+    CHECK(omnibuf_gm_decode_blind_json(bad, 1.0)[0] == '\0');
+    CHECK(omnibuf_gm_last_error()[0] != '\0');
+
+    /* decode_blind_json_into: buffer too small returns -needed, bad wire returns -1.0 */
+    CHECK(omnibuf_gm_decode_blind_json_into(NULL, 0.0, small, 1.0) == -2.0);
+    CHECK(omnibuf_gm_decode_blind_json_into(bad, 1.0, out, sizeof(out)) == -1.0);
+
+    /* encode_blind_json: NULL or syntax error returns -1.0 */
+    CHECK(omnibuf_gm_encode_blind_json(NULL, out, sizeof(out), 0.0) == -1.0);
+    CHECK(omnibuf_gm_encode_blind_json("{bad", out, sizeof(out), 0.0) == -1.0);
+
+    /* opaque helpers: missing field and invalid field_num */
+    CHECK(omnibuf_gm_opaque_has_field(NULL, 0.0, 1.0) == 0.0);
+    CHECK(omnibuf_gm_opaque_has_field(NULL, 0.0, 0.0) == 0.0);
+    CHECK(omnibuf_gm_opaque_field_offset(NULL, 0.0, 1.0) == -1.0);
+    CHECK(omnibuf_gm_opaque_field_offset(NULL, 0.0, 0.0) == -1.0);
+    CHECK(omnibuf_gm_opaque_field_wire_type(NULL, 0.0, 1.0) == -1.0);
+    CHECK(omnibuf_gm_opaque_field_wire_type(NULL, 0.0, -5.0) == -1.0);
+
+    /* opaque_splice: buffer too small, invalid field_num, and field removal */
+    const char f1[2] = {0x21, 0x03}; /* field 1 uint = 1 */
+    CHECK(omnibuf_gm_opaque_splice(f1, 2.0, 0.0, NULL, 0.0, out, sizeof(out)) == -1.0);
+    CHECK(omnibuf_gm_opaque_splice(f1, 2.0, 1.0, f1, 2.0, small, 1.0) == -2.0);
+    CHECK(omnibuf_gm_opaque_splice(f1, 2.0, 1.0, NULL, 0.0, out, sizeof(out)) == 0.0);
+
+    /* varint_encode / decode error paths */
+    CHECK(omnibuf_gm_varint_encode(16384.0, small, 2.0) == -4.0);
+    CHECK(omnibuf_gm_varint_encode(16384.0, NULL, 16.0) == -4.0);
+    CHECK(omnibuf_gm_varint_decode(bad, 1.0) == -1.0);
+    CHECK(omnibuf_gm_varint_decode(NULL, 1.0) == -1.0);
+}
+
 int main(void) {
     test_varint_and_zigzag();
     test_utf8_validation();
@@ -781,6 +1203,12 @@ int main(void) {
     test_opaque_splice_submsg_hardening();
     test_ffi_varint_float_bounds();
     test_tree_node_depth_32_boundary();
+    test_status_and_wire_primitives();
+    test_malformed_wire_validation();
+    test_opaque_find_two_and_remove();
+    test_blind_json_edge_cases();
+    test_struct_roundtrips();
+    test_gamemaker_ffi_error_paths();
 
     printf("test_omnibuf_gm: %d assertions passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
